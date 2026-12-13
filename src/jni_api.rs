@@ -14,7 +14,7 @@ use jni::sys::{jbyteArray, jfloat};
 use jni::JNIEnv;
 use serde::Deserialize;
 
-use crate::config::{Config, OcrBackend};
+use crate::config::{Config, OcrBackend, TranslateBackend};
 use crate::pipeline::Pipeline;
 use crate::types::{Rect, TextLine};
 
@@ -45,6 +45,7 @@ pub extern "system" fn Java_eu_kanade_tachiyomi_data_translate_PageTranslator_na
     translator: JString,
     font_path: JString,
     font_scale: jfloat,
+    api_key: JString,
 ) -> jbyteArray {
     let result = (|| -> Result<Vec<u8>> {
         let encoded = env
@@ -70,6 +71,10 @@ pub extern "system" fn Java_eu_kanade_tachiyomi_data_translate_PageTranslator_na
             .get_string(&font_path)
             .map_err(|e| anyhow!("cannot read font path: {e}"))?
             .into();
+        let api_key: String = env
+            .get_string(&api_key)
+            .map_err(|e| anyhow!("cannot read API key: {e}"))?
+            .into();
 
         let bytes = translate_page(
             &encoded,
@@ -79,6 +84,7 @@ pub extern "system" fn Java_eu_kanade_tachiyomi_data_translate_PageTranslator_na
             &translator,
             &font,
             font_scale,
+            &api_key,
         )?;
         Ok(bytes)
     })();
@@ -117,6 +123,7 @@ fn translate_page(
     translator: &str,
     font: &str,
     font_scale: f32,
+    api_key: &str,
 ) -> Result<Vec<u8>> {
     let page: RgbaImage = image::load_from_memory(encoded)
         .context("cannot decode the page image")?
@@ -129,6 +136,22 @@ fn translate_page(
     cfg.source_lang = source.parse()?;
     cfg.ocr.backend = OcrBackend::None; // text arrives from ML Kit
     cfg.translate.backend = translator.parse()?;
+    if !api_key.trim().is_empty() {
+        match cfg.translate.backend {
+            TranslateBackend::Deepl => cfg.translate.deepl_api_key = Some(api_key.to_string()),
+            TranslateBackend::Openai => cfg.translate.openai_api_key = Some(api_key.to_string()),
+            TranslateBackend::Libre => {
+                // A bare value is treated as the API key; an http(s) value is
+                // taken as a self-hosted LibreTranslate endpoint.
+                if api_key.starts_with("http") {
+                    cfg.translate.libre_endpoint = Some(api_key.to_string());
+                } else {
+                    cfg.translate.libre_api_key = Some(api_key.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
     cfg.render.font = Some(PathBuf::from(font));
     let scale = if font_scale.is_finite() && font_scale > 0.0 {
         font_scale

@@ -119,11 +119,19 @@ impl Pipeline {
             if line.text.trim().is_empty() {
                 continue;
             }
+            let (cx, cy) = line.rect.center();
             let mut best: Option<(usize, f32)> = None;
             for (i, bubble) in detection.bubbles.iter().enumerate() {
                 let ratio = line.rect.overlap_ratio(&bubble.rect);
-                if ratio >= 0.55 && best.map(|(_, r)| ratio > r).unwrap_or(true) {
-                    best = Some((i, ratio));
+                // OCR boxes often overshoot the bubble outline, so a line also
+                // belongs to a bubble when its centre falls inside it.
+                let score = if bubble.rect.contains(cx, cy) {
+                    ratio.max(0.6)
+                } else {
+                    ratio
+                };
+                if score >= 0.55 && best.map(|(_, r)| score > r).unwrap_or(true) {
+                    best = Some((i, score));
                 }
             }
             match best {
