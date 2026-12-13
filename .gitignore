@@ -1,0 +1,6 @@
+/target
+**/*.rs.bk
+config.toml
+*.manhwa.json
+*.mask.png
+build.log

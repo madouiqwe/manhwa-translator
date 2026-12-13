@@ -1,0 +1,78 @@
+# manhwa-translator — إعداد نموذجي
+# انسخه إلى config.toml ثم عدّله.
+
+# لغة الصفحة الأصلية: auto تترك الكشف لمحرّك الترجمة.
+source_lang = "auto"
+# لغة الترجمة المطلوبة.
+target_lang = "ar"
+
+[detect]
+# البكسل الأفتح من هذه القيمة يُعدّ ورقًا داخل فقاعة الحوار.
+min_luma = 232
+# أقصى فرق بين القنوات (R,G,B) قبل اعتبار اللون غير محايد.
+max_tint = 40
+# أصغر مساحة مقبولة للفقاعة كنسبة من الصفحة.
+min_area_pct = 0.0015
+# أكبر مساحة مقبولة (خلفية الصفحة تُرفض).
+max_area_pct = 0.50
+min_dim_px = 24
+# مساحة الفقاعة / مساحة مستطيلها؛ الفقاعات محدّبة تقريبًا.
+min_fill_ratio = 0.42
+max_aspect = 6.0
+border_margin_px = 4
+reading_order_row = 24
+pad_px = 3
+
+[ocr]
+# none | tesseract | http
+backend = "tesseract"
+# فارغة = تُشتق من source_lang.
+languages = []
+# 6 = كتلة نصّ متجانسة.
+psm = 6
+min_confidence = 0.35
+# تكبير الصفحة قبل القراءة؛ نصّ المانهوا صغير عادة.
+upscale = 2.0
+tesseract_bin = "tesseract"
+# http_endpoint = "https://example.com/ocr"
+# http_api_key = "..."
+timeout_secs = 120
+
+[translate]
+# none | google | deepl | libre | openai
+backend = "google"
+# deepl_api_key = "..."
+deepl_pro = false
+# libre_endpoint = "http://localhost:5000"
+openai_base_url = "https://api.openai.com/v1"
+openai_model = "gpt-4o-mini"
+temperature = 0.3
+batch_size = 30
+timeout_secs = 120
+retries = 3
+
+# أسماء الشخصيات: تُمرّر إلى النموذج اللغوي وتُطبَّق حرفيًا بعد الترجمة.
+[translate.glossary]
+"Shin" = "شين"
+
+[inpaint]
+# none | fill | http
+mode = "fill"
+padding_px = 1
+# http_endpoint = "https://example.com/inpaint"
+
+[render]
+# خط يغطي العربية؛ اتركه فارغًا للبحث في خطوط النظام.
+# font = "C:\\Windows\\Fonts\\segoeui.ttf"
+# حجم ثابت بالبكسل؛ اتركه معلّقًا لملاءمة تلقائية لكل فقاعة.
+# font_size = 28.0
+min_font_size = 10.0
+max_font_size = 48.0
+line_spacing = 1.28
+padding_ratio = 0.10
+text_color = "#111111"
+stroke_width = 0
+stroke_color = "#ffffff"
+# left | center | right
+align = "center"
+uppercase = false

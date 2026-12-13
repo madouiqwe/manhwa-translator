@@ -1,0 +1,45 @@
+[package]
+name = "manhwa-translator"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Manhwa / manga / webtoon page translation pipeline: detect bubbles, OCR, translate, clean the bubbles and re-typeset the result."
+license = "MIT"
+
+[lib]
+name = "manhwa_translator"
+path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "manhwa"
+path = "src/main.rs"
+
+[features]
+default = []
+# Builds the JNI entry point used by the Android app.
+android = ["dep:jni"]
+
+[dependencies]
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "tiff", "gif"] }
+fontdue = "0.9"
+rustybuzz = "0.20"
+clap = { version = "4", features = ["derive"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+toml = "0.8"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+rayon = "1"
+log = "0.4"
+env_logger = "0.11"
+base64 = "0.22"
+jni = { version = "0.21", optional = true }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

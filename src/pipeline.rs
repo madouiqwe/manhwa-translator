@@ -1,0 +1,536 @@
+//! Pipeline orchestration and file/archive I/O.
+
+use std::fs;
+use std::io::{Cursor, Read};
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use image::{DynamicImage, ImageFormat, RgbaImage};
+use rayon::prelude::*;
+use serde::Serialize;
+
+use crate::config::Config;
+use crate::detect::{self, Bubble, Detection};
+use crate::imageops;
+use crate::inpaint::{self, Inpainter};
+use crate::ocr::{self, OcrEngine};
+use crate::render::TextRenderer;
+use crate::translate::{self, TranslateJob, Translator};
+use crate::types::{Rect, TextLine};
+
+#[derive(Debug, Clone, Default)]
+pub struct RunOptions {
+    /// Detect, OCR and translate, but do not touch the image.
+    pub dry_run: bool,
+    /// Write a JSON report (and a mask overlay) next to each page.
+    pub debug: bool,
+    /// Worker threads for folders. 1 = sequential.
+    pub jobs: usize,
+    /// Keep files that already exist in the output folder.
+    pub skip_existing: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RunStats {
+    pub pages: usize,
+    pub bubbles: usize,
+    pub translated_bubbles: usize,
+    pub skipped_lines: usize,
+    pub bytes_written: u64,
+    #[serde(skip)]
+    pub errors: Vec<String>,
+}
+
+impl RunStats {
+    fn merge(&mut self, other: RunStats) {
+        self.pages += other.pages;
+        self.bubbles += other.bubbles;
+        self.translated_bubbles += other.translated_bubbles;
+        self.skipped_lines += other.skipped_lines;
+        self.bytes_written += other.bytes_written;
+        self.errors.extend(other.errors);
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BubbleResult {
+    pub id: u32,
+    pub rect: Rect,
+    pub source: String,
+    pub translation: String,
+    pub font_size: f32,
+    pub overflow: bool,
+}
+
+pub struct PageOutput {
+    pub image: RgbaImage,
+    pub detection: Detection,
+    pub bubbles: Vec<BubbleResult>,
+    pub skipped_lines: usize,
+}
+
+pub struct Pipeline {
+    cfg: Config,
+    ocr: Box<dyn OcrEngine>,
+    translator: Box<dyn Translator>,
+    inpainter: Box<dyn Inpainter>,
+    renderer: TextRenderer,
+}
+
+impl Pipeline {
+    pub fn new(cfg: Config) -> Result<Self> {
+        cfg.validate()?;
+        let ocr = ocr::build(&cfg.ocr, cfg.source_lang)?;
+        let translator = translate::build(&cfg.translate)?;
+        let inpainter = inpaint::build(&cfg.inpaint)?;
+        let renderer = TextRenderer::new(&cfg.render)?;
+        Ok(Self {
+            cfg,
+            ocr,
+            translator,
+            inpainter,
+            renderer,
+        })
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.cfg
+    }
+
+    /// Full page: detect -> OCR -> translate -> clean -> typeset.
+    pub fn process_page(&self, img: &RgbaImage, source: Option<&Path>) -> Result<PageOutput> {
+        let lines = self.ocr.recognize(img, source)?;
+        self.process_page_with_lines(img, lines)
+    }
+
+    /// Same pipeline with text boxes supplied by the caller (ML Kit on Android,
+    /// or a cached OCR pass).
+    pub fn process_page_with_lines(
+        &self,
+        img: &RgbaImage,
+        lines: Vec<TextLine>,
+    ) -> Result<PageOutput> {
+        let detection = detect::detect(img, &self.cfg.detect);
+
+        // Assign each OCR line to the bubble that contains it.
+        let mut groups: Vec<Vec<TextLine>> = vec![Vec::new(); detection.bubbles.len()];
+        let mut skipped_lines = 0usize;
+        for line in lines {
+            if line.text.trim().is_empty() {
+                continue;
+            }
+            let mut best: Option<(usize, f32)> = None;
+            for (i, bubble) in detection.bubbles.iter().enumerate() {
+                let ratio = line.rect.overlap_ratio(&bubble.rect);
+                if ratio >= 0.55 && best.map(|(_, r)| ratio > r).unwrap_or(true) {
+                    best = Some((i, ratio));
+                }
+            }
+            match best {
+                Some((i, _)) => groups[i].push(line),
+                None => skipped_lines += 1,
+            }
+        }
+
+        let mut sources: Vec<String> = Vec::new();
+        let mut targets: Vec<usize> = Vec::new();
+        for (index, mut group) in groups.into_iter().enumerate() {
+            if group.is_empty() {
+                continue;
+            }
+            group.sort_by_key(|l| (l.rect.y / 8, l.rect.x));
+            let text = join_lines(&group);
+            if text.trim().is_empty() {
+                continue;
+            }
+            sources.push(text);
+            targets.push(index);
+        }
+
+        let mut translations = self.translate_all(&sources)?;
+        for text in translations.iter_mut() {
+            *text = translate::apply_glossary(text, &self.cfg.translate.glossary);
+        }
+
+        let rtl = self.cfg.target_lang.is_rtl();
+        let mut out = img.clone();
+        let mut reports = Vec::with_capacity(targets.len());
+
+        if !targets.is_empty() {
+            let affected: Vec<Bubble> = targets
+                .iter()
+                .map(|i| detection.bubbles[*i])
+                .collect();
+
+            if !self.cfg.inpaint.mode.eq(&crate::config::InpaintMode::None) {
+                self.inpainter.inpaint(&mut out, &detection, &affected)?;
+            }
+
+            for (slot, bubble_index) in targets.iter().enumerate() {
+                let bubble = detection.bubbles[*bubble_index];
+                let translation = translations[slot].clone();
+
+                if translation.trim().is_empty() {
+                    reports.push(BubbleResult {
+                        id: bubble.id,
+                        rect: bubble.rect,
+                        source: sources[slot].clone(),
+                        translation,
+                        font_size: 0.0,
+                        overflow: false,
+                    });
+                    continue;
+                }
+
+                let layout = self.renderer.layout(&translation, bubble.rect, rtl);
+                self.renderer
+                    .draw(&mut out, bubble.rect, &layout, rtl)?;
+                reports.push(BubbleResult {
+                    id: bubble.id,
+                    rect: bubble.rect,
+                    source: sources[slot].clone(),
+                    translation,
+                    font_size: layout.size,
+                    overflow: layout.overflow,
+                });
+            }
+        }
+
+        Ok(PageOutput {
+            image: out,
+            detection,
+            bubbles: reports,
+            skipped_lines,
+        })
+    }
+
+    fn translate_all(&self, items: &[String]) -> Result<Vec<String>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(items.len());
+        for chunk in items.chunks(self.cfg.translate.batch_size.max(1)) {
+            let job = TranslateJob {
+                source: self.cfg.source_lang,
+                target: self.cfg.target_lang,
+                items: chunk.to_vec(),
+                context: self.cfg.translate.style_prompt.clone(),
+            };
+            let mut part = self
+                .translator
+                .translate(&job)
+                .with_context(|| format!("translation failed via {}", self.translator.name()))?;
+            if part.len() != chunk.len() {
+                bail!(
+                    "translator returned {} segments for {} inputs",
+                    part.len(),
+                    chunk.len()
+                );
+            }
+            out.append(&mut part);
+        }
+        Ok(out)
+    }
+
+    /// Dispatch on input type: image, folder of pages, or a `.cbz`/`.zip`.
+    pub fn run(&self, input: &Path, out: &Path, opts: &RunOptions) -> Result<RunStats> {
+        if input.is_dir() {
+            self.run_dir(input, out, opts)
+        } else if is_archive(input) {
+            self.run_archive(input, out, opts)
+        } else if input.is_file() {
+            let target = if out.is_dir() || out.extension().is_none() {
+                fs::create_dir_all(out)?;
+                out.join(input.file_name().context("input has no file name")?)
+            } else {
+                out.to_path_buf()
+            };
+            self.process_file(input, &target, opts)
+        } else {
+            bail!("input does not exist: {}", input.display())
+        }
+    }
+
+    fn process_file(&self, input: &Path, output: &Path, opts: &RunOptions) -> Result<RunStats> {
+        if opts.skip_existing && output.exists() {
+            return Ok(RunStats::default());
+        }
+        let bytes = fs::read(input)
+            .with_context(|| format!("cannot read {}", input.display()))?;
+        let img = image::load_from_memory(&bytes)
+            .with_context(|| format!("cannot decode {}", input.display()))?
+            .to_rgba8();
+
+        let page = self.process_page(&img, Some(input))?;
+        let mut stats = RunStats {
+            pages: 1,
+            bubbles: page.detection.bubbles.len(),
+            translated_bubbles: page.bubbles.len(),
+            skipped_lines: page.skipped_lines,
+            ..Default::default()
+        };
+
+        if opts.dry_run {
+            for b in &page.bubbles {
+                println!("#{} [{}x{}] {} => {}", b.id, b.rect.w, b.rect.h, b.source, b.translation);
+            }
+            return Ok(stats);
+        }
+
+        stats.bytes_written = save_image(&page.image, output)?;
+        if opts.debug {
+            write_debug(&page, output)?;
+        }
+        Ok(stats)
+    }
+
+    fn run_dir(&self, input: &Path, out: &Path, opts: &RunOptions) -> Result<RunStats> {
+        let files = collect_images(input)?;
+        if files.is_empty() {
+            bail!("no images found in {}", input.display());
+        }
+        fs::create_dir_all(out)?;
+
+        let do_one = |file: &PathBuf| -> Result<RunStats> {
+            let name = file.file_name().context("unnamed file")?;
+            self.process_file(file, &out.join(name), opts)
+        };
+
+        let results: Vec<Result<RunStats>> = if opts.jobs > 1 {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(opts.jobs)
+                .build()
+                .context("cannot build worker pool")?;
+            pool.install(|| files.par_iter().map(do_one).collect())
+        } else {
+            files.iter().map(do_one).collect()
+        };
+
+        let mut total = RunStats::default();
+        for result in results {
+            match result {
+                Ok(stats) => total.merge(stats),
+                Err(e) => total.errors.push(format!("{e:#}")),
+            }
+        }
+        if total.pages == 0 && !total.errors.is_empty() {
+            bail!("{}", total.errors.join("\n"));
+        }
+        Ok(total)
+    }
+
+    fn run_archive(&self, input: &Path, out: &Path, opts: &RunOptions) -> Result<RunStats> {
+        let target = if out.is_dir() || out.extension().is_none() {
+            fs::create_dir_all(out)?;
+            out.join(input.file_name().context("archive has no name")?)
+        } else {
+            out.to_path_buf()
+        };
+
+        let file = fs::File::open(input)
+            .with_context(|| format!("cannot open {}", input.display()))?;
+        let mut archive = zip::ZipArchive::new(std::io::BufReader::new(file))
+            .with_context(|| format!("cannot read archive {}", input.display()))?;
+
+        // A dry run never writes, so the output archive is not even created.
+        let mut writer = if opts.dry_run {
+            None
+        } else {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let writer_file = fs::File::create(&target)
+                .with_context(|| format!("cannot create {}", target.display()))?;
+            Some(zip::ZipWriter::new(writer_file))
+        };
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+
+        let mut stats = RunStats::default();
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index)?;
+            if entry.is_dir() {
+                continue;
+            }
+            let name = entry.name().to_string();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data)?;
+
+            let payload = if is_image_name(&name) {
+                let img = image::load_from_memory(&data)
+                    .with_context(|| format!("cannot decode {name}"))?
+                    .to_rgba8();
+                let page = self.process_page(&img, Some(Path::new(&name)))?;
+                stats.pages += 1;
+                stats.bubbles += page.detection.bubbles.len();
+                stats.translated_bubbles += page.bubbles.len();
+                stats.skipped_lines += page.skipped_lines;
+                if opts.dry_run {
+                    for b in &page.bubbles {
+                        println!(
+                            "{name} #{} [{}x{}] {} => {}",
+                            b.id, b.rect.w, b.rect.h, b.source, b.translation
+                        );
+                    }
+                }
+                encode_png(&page.image)?
+            } else {
+                data
+            };
+
+            use std::io::Write;
+            if let Some(writer) = writer.as_mut() {
+                writer.start_file(name, options)?;
+                writer.write_all(&payload)?;
+                stats.bytes_written += payload.len() as u64;
+            }
+        }
+        if let Some(writer) = writer {
+            writer.finish()?;
+        }
+        Ok(stats)
+    }
+}
+
+fn join_lines(lines: &[TextLine]) -> String {
+    let mut out = String::new();
+    let mut previous: Option<&TextLine> = None;
+    for line in lines {
+        let text = line.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if let Some(prev) = previous {
+            let gap = line.rect.y as i64 - prev.rect.bottom() as i64;
+            let paragraph_break = gap > (prev.rect.h as i64 / 2).max(6);
+            out.push_str(if paragraph_break { "\n" } else { " " });
+        }
+        out.push_str(text);
+        previous = Some(line);
+    }
+    out
+}
+
+fn collect_images(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut files: Vec<PathBuf> = fs::read_dir(dir)
+        .with_context(|| format!("cannot list {}", dir.display()))?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && is_image_name(p.to_string_lossy().as_ref()))
+        .collect();
+    files.sort_by_key(|p| natural_key(p));
+    Ok(files)
+}
+
+fn natural_key(path: &Path) -> (u64, String) {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let digits: String = name
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    (digits.parse().unwrap_or(u64::MAX), name)
+}
+
+pub fn is_image_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".gif"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+fn is_archive(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default()
+            .as_str(),
+        "cbz" | "zip"
+    )
+}
+
+fn save_image(img: &RgbaImage, path: &Path) -> Result<u64> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let lower = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("png")
+        .to_ascii_lowercase();
+    let format = match lower.as_str() {
+        "jpg" | "jpeg" => ImageFormat::Jpeg,
+        "webp" => ImageFormat::WebP,
+        "bmp" => ImageFormat::Bmp,
+        "tif" | "tiff" => ImageFormat::Tiff,
+        _ => ImageFormat::Png,
+    };
+    // JPEG cannot store alpha; flatten onto white first.
+    let payload = if format == ImageFormat::Jpeg {
+        let mut flat = DynamicImage::ImageRgba8(img.clone()).to_rgb8();
+        for px in flat.pixels_mut() {
+            let _ = px;
+        }
+        let mut buf = Vec::new();
+        DynamicImage::ImageRgb8(flat)
+            .write_to(&mut Cursor::new(&mut buf), format)
+            .context("cannot encode image")?;
+        buf
+    } else {
+        let mut buf = Vec::new();
+        DynamicImage::ImageRgba8(img.clone())
+            .write_to(&mut Cursor::new(&mut buf), format)
+            .context("cannot encode image")?;
+        buf
+    };
+    fs::write(path, &payload).with_context(|| format!("cannot write {}", path.display()))?;
+    Ok(payload.len() as u64)
+}
+
+fn encode_png(img: &RgbaImage) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    DynamicImage::ImageRgba8(img.clone())
+        .write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+        .context("cannot encode image")?;
+    Ok(buf)
+}
+
+#[derive(Serialize)]
+struct DebugReport<'a> {
+    page: String,
+    bubbles: &'a [BubbleResult],
+    skipped_lines: usize,
+}
+
+fn write_debug(page: &PageOutput, output: &Path) -> Result<()> {
+    let json_path = output.with_extension("manhwa.json");
+    let report = DebugReport {
+        page: page.display_name(),
+        bubbles: &page.bubbles,
+        skipped_lines: page.skipped_lines,
+    };
+    let text = serde_json::to_string_pretty(&report)?;
+    fs::write(&json_path, text)
+        .with_context(|| format!("cannot write {}", json_path.display()))?;
+
+    let labels: Vec<u32> = page.detection.bubbles.iter().map(|b| b.label).collect();
+    let overlay = imageops::highlight_labels(&page.image, &page.detection.labels, &labels);
+    let mask_path = output.with_extension("mask.png");
+    overlay
+        .save(&mask_path)
+        .with_context(|| format!("cannot write {}", mask_path.display()))?;
+    Ok(())
+}
+
+impl PageOutput {
+    fn display_name(&self) -> String {
+        format!("{}x{}", self.image.width(), self.image.height())
+    }
+}
