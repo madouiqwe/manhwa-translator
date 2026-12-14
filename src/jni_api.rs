@@ -158,8 +158,12 @@ fn translate_page(
     } else {
         1.0
     };
-    cfg.render.min_font_size = (cfg.render.min_font_size * scale).max(6.0);
-    cfg.render.max_font_size = (cfg.render.max_font_size * scale).max(8.0);
+    // Phone-tuned typesetting: larger floor/ceiling and airier spacing than the
+    // desktop defaults, which render Arabic too small inside bubbles.
+    cfg.render.min_font_size = (16.0 * scale).max(10.0);
+    cfg.render.max_font_size = (72.0 * scale).max(24.0);
+    cfg.render.padding_ratio = 0.14;
+    cfg.render.line_spacing = 1.35;
     cfg.validate()?;
 
     let pipeline = Pipeline::new(cfg)?;
