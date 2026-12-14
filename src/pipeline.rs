@@ -85,6 +85,111 @@ pub struct Pipeline {
     renderer: TextRenderer,
 }
 
+/// Comics are mostly lettered in capitals over several short lines, which
+/// translates badly as-is: lowercase, then re-capitalise sentence starts and
+/// the standalone pronoun. Scripto-continua text is unaffected.
+fn to_sentence_case(text: &str) -> String {
+    let joined = text.replace("-\n", "").replace('\n', " ");
+    let chars: Vec<char> = joined.to_lowercase().chars().collect();
+    let mut out: Vec<char> = Vec::with_capacity(chars.len());
+    let mut sentence_start = true;
+    for (i, &c) in chars.iter().enumerate() {
+        let prev = if i == 0 { ' ' } else { chars[i - 1] };
+        let next = chars.get(i + 1).copied().unwrap_or(' ');
+        let mut c = c;
+        if sentence_start && c.is_ascii_lowercase() {
+            c = c.to_ascii_uppercase();
+        } else if c == 'i'
+            && (prev == ' ' || prev == '\t')
+            && (next == ' ' || next == '\t' || next == '.' || next == ',' || next == '!' || next == '?')
+        {
+            c = 'I';
+        }
+        if matches!(c, '.' | '!' | '?' | '…') {
+            sentence_start = true;
+        } else if !c.is_whitespace() {
+            sentence_start = false;
+        }
+        out.push(c);
+    }
+    out.into_iter().collect()
+}
+
+/// Scan credits and site addresses are left untouched instead of translated.
+fn is_watermark(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.contains("www.")
+        || lower.contains("http://")
+        || lower.contains("https://")
+        || lower.contains(".com")
+        || lower.contains(".net")
+        || lower.contains(".org")
+}
+
+/// Dark text on light bubbles, light text on dark ones (narration boxes).
+fn text_color_for(bg: [u8; 4]) -> [u8; 4] {
+    fn linear(c: u8) -> f32 {
+        let s = c as f32 / 255.0;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    let luminance = 0.2126 * linear(bg[0]) + 0.7152 * linear(bg[1]) + 0.0722 * linear(bg[2]);
+    if luminance > 0.4 {
+        [17, 17, 17, 255]
+    } else {
+        [245, 240, 230, 255]
+    }
+}
+
+fn border_median_color(page: &RgbaImage, rect: Rect) -> [u8; 4] {
+    let (w, h) = (page.width(), page.height());
+    let r = rect.clamp(w, h);
+    if r.w == 0 || r.h == 0 {
+        return [255, 255, 255, 255];
+    }
+    let inset = 2u32;
+    let x0 = r.x.saturating_sub(inset);
+    let x1 = (r.right() + inset).min(w);
+    let y0 = r.y.saturating_sub(inset);
+    let y1 = (r.bottom() + inset).min(h);
+    let mut samples: Vec<[u8; 3]> = Vec::new();
+    for x in x0..x1 {
+        for y in [y0, y1.saturating_sub(1)] {
+            let p = page.get_pixel(x, y).0;
+            samples.push([p[0], p[1], p[2]]);
+        }
+    }
+    for y in y0..y1 {
+        for x in [x0, x1.saturating_sub(1)] {
+            let p = page.get_pixel(x, y).0;
+            samples.push([p[0], p[1], p[2]]);
+        }
+    }
+    if samples.is_empty() {
+        return [255, 255, 255, 255];
+    }
+    let mut color = [255u8; 4];
+    for channel in 0..3 {
+        let mut values: Vec<u8> = samples.iter().map(|s| s[channel]).collect();
+        values.sort_unstable();
+        color[channel] = values[values.len() / 2];
+    }
+    color
+}
+
+fn fill_rect_solid(page: &mut RgbaImage, rect: Rect, color: [u8; 4]) {
+    let (w, h) = (page.width(), page.height());
+    let r = rect.clamp(w, h);
+    for y in r.y..r.bottom() {
+        for x in r.x..r.right() {
+            page.put_pixel(x, y, image::Rgba(color));
+        }
+    }
+}
+
 fn cluster_skipped_lines(mut lines: Vec<TextLine>) -> Vec<Vec<TextLine>> {
     lines.sort_by_key(|l| (l.rect.y / 8, l.rect.x));
     let mut clusters: Vec<Vec<TextLine>> = Vec::new();
@@ -94,7 +199,8 @@ fn cluster_skipped_lines(mut lines: Vec<TextLine>) -> Vec<Vec<TextLine>> {
             let union = cluster.iter().map(|l| l.rect).reduce(|a, b| a.union(&b)).unwrap();
             let vertical_gap = line.rect.y as i64 - union.bottom() as i64;
             let overlaps_x = !(line.rect.right() < union.x || union.right() < line.rect.x);
-            let threshold = (union.h.max(line.rect.h) as i64 * 3 / 2).max(12);
+            let min_line_h = cluster.iter().map(|l| l.rect.h).min().unwrap_or(line.rect.h);
+            let threshold = (min_line_h.min(line.rect.h) as f32 * 0.8) as i64;
             if vertical_gap >= -2 && vertical_gap <= threshold && overlaps_x {
                 target = Some(i);
                 break;
@@ -120,47 +226,7 @@ fn padded_union(group: &[TextLine]) -> Rect {
     )
 }
 
-/// Fills [rect] with the median colour of its border surroundings (used for
-/// synthetic bubbles that have no detection mask to fill from).
-fn fill_rect_with_border_color(page: &mut RgbaImage, rect: Rect) {
-    let (w, h) = (page.width(), page.height());
-    let r = rect.clamp(w, h);
-    if r.w == 0 || r.h == 0 {
-        return;
-    }
-    let inset = 2u32;
-    let x0 = r.x.saturating_sub(inset);
-    let x1 = (r.right() + inset).min(w);
-    let y0 = r.y.saturating_sub(inset);
-    let y1 = (r.bottom() + inset).min(h);
-    let mut samples: Vec<[u8; 3]> = Vec::new();
-    for x in x0..x1 {
-        for y in [y0, y1.saturating_sub(1)] {
-            let p = page.get_pixel(x, y).0;
-            samples.push([p[0], p[1], p[2]]);
-        }
-    }
-    for y in y0..y1 {
-        for x in [x0, x1.saturating_sub(1)] {
-            let p = page.get_pixel(x, y).0;
-            samples.push([p[0], p[1], p[2]]);
-        }
-    }
-    if samples.is_empty() {
-        return;
-    }
-    let mut color = [0u8; 3];
-    for channel in 0..3 {
-        let mut values: Vec<u8> = samples.iter().map(|s| s[channel]).collect();
-        values.sort_unstable();
-        color[channel] = values[values.len() / 2];
-    }
-    for y in r.y..r.bottom() {
-        for x in r.x..r.right() {
-            page.put_pixel(x, y, image::Rgba([color[0], color[1], color[2], 255]));
-        }
-    }
-}
+// Border-colour helpers live above cluster_skipped_lines.
 
 impl Pipeline {
     pub fn new(cfg: Config) -> Result<Self> {
@@ -257,14 +323,20 @@ impl Pipeline {
             }
             group.sort_by_key(|l| (l.rect.y / 8, l.rect.x));
             let text = join_lines(&group);
-            if text.trim().is_empty() {
+            // Watermarks/site credits and symbol-only scraps stay untouched.
+            if text.trim().is_empty()
+                || is_watermark(&text)
+                || !text.chars().any(|c| c.is_alphabetic())
+            {
                 continue;
             }
             sources.push(text);
             targets.push(index);
         }
 
-        let mut translations = self.translate_all(&sources)?;
+        let for_translation: Vec<String> =
+            sources.iter().map(|s| to_sentence_case(s)).collect();
+        let mut translations = self.translate_all(&for_translation)?;
         for text in translations.iter_mut() {
             *text = translate::apply_glossary(text, &self.cfg.translate.glossary);
         }
@@ -322,12 +394,29 @@ impl Pipeline {
         let mut reports = Vec::with_capacity(targets.len());
 
         if !targets.is_empty() {
+            // Background colours from the untouched page drive flat fills and
+            // readable per-bubble text colour choices.
+            let bg_colors: Vec<[u8; 4]> = targets
+                .iter()
+                .map(|&bubble_index| {
+                    if bubble_index < synthetic_from {
+                        imageops::dominant_color(
+                            img,
+                            &detection.labels,
+                            detection.bubbles[bubble_index].label,
+                        )
+                    } else {
+                        border_median_color(img, detection.bubbles[bubble_index].rect)
+                    }
+                })
+                .collect();
+
             if !self.cfg.inpaint.mode.eq(&crate::config::InpaintMode::None) {
                 // Synthetic bubbles (from unassigned lines) have no detection
                 // mask; fill them flat with their border colour instead.
                 for (slot, bubble_index) in targets.iter().enumerate() {
                     if *bubble_index >= synthetic_from && !translations[slot].trim().is_empty() {
-                        fill_rect_with_border_color(&mut out, detection.bubbles[*bubble_index].rect);
+                        fill_rect_solid(&mut out, detection.bubbles[*bubble_index].rect, bg_colors[slot]);
                     }
                 }
 
@@ -359,8 +448,29 @@ impl Pipeline {
                 }
 
                 let layout = self.renderer.layout(&translation, bubble.rect, rtl);
-                self.renderer
-                    .draw(&mut out, bubble.rect, &layout, rtl)?;
+                let mut draw_area = bubble.rect;
+                if layout.overflow {
+                    // Grow a clean patch so oversized text stays readable
+                    // instead of spilling onto the artwork.
+                    let grown_w = ((layout.width * 1.15).ceil() as u32).max(bubble.rect.w);
+                    let grown_h = ((layout.height * 1.3).ceil() as u32).max(bubble.rect.h);
+                    let center_x = bubble.rect.x + bubble.rect.w / 2;
+                    let center_y = bubble.rect.y + bubble.rect.h / 2;
+                    draw_area = Rect::new(
+                        center_x.saturating_sub(grown_w / 2),
+                        center_y.saturating_sub(grown_h / 2),
+                        grown_w,
+                        grown_h,
+                    );
+                    fill_rect_solid(&mut out, draw_area, bg_colors[slot]);
+                }
+                self.renderer.draw_with_color(
+                    &mut out,
+                    draw_area,
+                    &layout,
+                    rtl,
+                    text_color_for(bg_colors[slot]),
+                )?;
                 reports.push(BubbleResult {
                     id: bubble.id,
                     rect: bubble.rect,
@@ -708,5 +818,33 @@ fn write_debug(page: &PageOutput, output: &Path) -> Result<()> {
 impl PageOutput {
     fn display_name(&self) -> String {
         format!("{}x{}", self.image.width(), self.image.height())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sentence_case_restores_sentence_starts() {
+        assert_eq!(to_sentence_case("WHERE ARE YOU GOING?"), "Where are you going?");
+        assert_eq!(
+            to_sentence_case("i think i should go. why not?"),
+            "I think I should go. Why not?"
+        );
+        assert_eq!(to_sentence_case("hello-\nworld"), "Helloworld");
+    }
+
+    #[test]
+    fn watermarks_are_detected() {
+        assert!(is_watermark("visit www.example.com for more"));
+        assert!(is_watermark("https://example.net/page"));
+        assert!(!is_watermark("where are you going?"));
+    }
+
+    #[test]
+    fn text_colour_flips_on_dark_backgrounds() {
+        assert_eq!(text_color_for([255, 255, 255, 255]), [17, 17, 17, 255]);
+        assert_eq!(text_color_for([10, 10, 10, 255]), [245, 240, 230, 255]);
     }
 }

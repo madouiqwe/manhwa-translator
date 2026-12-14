@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 
 use anyhow::{anyhow, Context, Result};
-use image::{DynamicImage, ImageFormat, RgbaImage};
+use image::{DynamicImage, RgbaImage};
 use jni::objects::{JByteArray, JObject, JString};
 use jni::sys::{jbyteArray, jfloat};
 use jni::JNIEnv;
@@ -260,11 +260,7 @@ pub extern "system" fn Java_eu_kanade_tachiyomi_data_translate_PageTranslator_na
         let pipeline = Pipeline::new(cfg)?;
         let output = pipeline.process_page_with_translations(&page, &items)?;
 
-        let mut png = Vec::new();
-        DynamicImage::ImageRgba8(output.image)
-            .write_to(&mut std::io::Cursor::new(&mut png), ImageFormat::Png)
-            .context("cannot encode the edited page")?;
-        Ok(png)
+        encode_jpeg(&output.image)
     })();
 
     match result {
@@ -344,11 +340,20 @@ fn translate_page_full(
     let pipeline = Pipeline::new(cfg)?;
     let output = pipeline.process_page_with_lines(&page, lines)?;
 
-    let mut png = Vec::new();
-    DynamicImage::ImageRgba8(output.image)
-        .write_to(&mut std::io::Cursor::new(&mut png), ImageFormat::Png)
-        .context("cannot encode the translated page")?;
-    Ok((png, output.bubbles))
+    Ok((encode_jpeg(&output.image)?, output.bubbles))
+}
+
+/// JPEG at high quality for the JNI round trip: encoding/decoding a full page
+/// as PNG costs seconds and megabytes that JPEG avoids at negligible loss.
+fn encode_jpeg(img: &RgbaImage) -> Result<Vec<u8>> {
+    let rgb = DynamicImage::ImageRgba8(img.clone()).to_rgb8();
+    let mut buf = Vec::new();
+    let mut cursor = std::io::Cursor::new(&mut buf);
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, 92);
+    encoder
+        .encode_image(&DynamicImage::ImageRgb8(rgb))
+        .context("cannot encode translated page")?;
+    Ok(buf)
 }
 
 fn translate_page(

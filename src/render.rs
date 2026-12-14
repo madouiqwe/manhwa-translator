@@ -309,7 +309,8 @@ impl TextRenderer {
         }
     }
 
-    /// Largest font size that fits the box, shrinking by 1 px.
+    /// Largest font size that fits the box (binary search; overflow is
+    /// monotonic in size).
     pub fn layout(&self, text: &str, area: Rect, rtl: bool) -> TextLayout {
         let text = self.prepare(text);
         let inner_w = area.w as f32 * (1.0 - 2.0 * self.padding_ratio);
@@ -320,17 +321,24 @@ impl TextRenderer {
             .unwrap_or_else(|| (inner_h * 0.55).clamp(self.min_size, self.max_size))
             .clamp(self.min_size, self.max_size);
 
-        let mut size = start;
-        loop {
-            let candidate = self.try_layout(&text, inner_w, inner_h, size, rtl);
-            if !candidate.overflow {
-                return candidate;
-            }
-            if size <= self.min_size + 0.01 {
-                return candidate;
-            }
-            size = (size - 1.0).max(self.min_size);
+        let at_start = self.try_layout(&text, inner_w, inner_h, start, rtl);
+        if !at_start.overflow {
+            return at_start;
         }
+        let mut lo = self.min_size;
+        let mut hi = start;
+        let mut best = self.try_layout(&text, inner_w, inner_h, lo, rtl);
+        while hi - lo > 1.0 {
+            let mid = (lo + hi) / 2.0;
+            let candidate = self.try_layout(&text, inner_w, inner_h, mid, rtl);
+            if candidate.overflow {
+                hi = mid;
+            } else {
+                lo = mid;
+                best = candidate;
+            }
+        }
+        best
     }
 
     /// Render a layout into `area`, centred vertically and aligned horizontally.
@@ -340,6 +348,17 @@ impl TextRenderer {
         area: Rect,
         layout: &TextLayout,
         rtl: bool,
+    ) -> Result<()> {
+        self.draw_with_color(canvas, area, layout, rtl, self.fill)
+    }
+
+    pub fn draw_with_color(
+        &self,
+        canvas: &mut RgbaImage,
+        area: Rect,
+        layout: &TextLayout,
+        rtl: bool,
+        fill: [u8; 4],
     ) -> Result<()> {
         let area = area.clamp(canvas.width(), canvas.height());
         if area.is_empty() || layout.lines.iter().all(|l| l.is_empty()) {
@@ -401,7 +420,7 @@ impl TextRenderer {
             let thick = dilate(&coverage, aw, ah, radius);
             composite(canvas, area, &thick, color);
         }
-        composite(canvas, area, &coverage, self.fill);
+        composite(canvas, area, &coverage, fill);
         Ok(())
     }
 }
