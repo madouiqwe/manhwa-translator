@@ -1,6 +1,6 @@
 //! Google Translate (free web endpoint). No API key, ~100 ms per segment.
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde_json::Value;
 
 use crate::net;
@@ -17,6 +17,15 @@ impl Translator for GoogleTranslator {
     }
 
     fn translate(&self, job: &TranslateJob) -> Result<Vec<String>> {
+        // One batched request per chunk when the endpoint preserves line
+        // breaks (it normally does); falls back to per-segment requests.
+        if job.items.iter().all(|t| !t.trim().is_empty()) {
+            if let Ok(out) = self.batched(job) {
+                if out.len() == job.items.len() {
+                    return Ok(out);
+                }
+            }
+        }
         let mut out = Vec::with_capacity(job.items.len());
         for text in &job.items {
             if text.trim().is_empty() {
@@ -30,7 +39,29 @@ impl Translator for GoogleTranslator {
 }
 
 impl GoogleTranslator {
+    fn batched(&self, job: &TranslateJob) -> Result<Vec<String>> {
+        let joined = job.items.join("\n");
+        let translated = self.request(&joined, job.source, job.target)?;
+        if translated.trim().is_empty() {
+            bail!("empty batch translation");
+        }
+        let parts: Vec<String> = translated.split('\n').map(|s| s.to_string()).collect();
+        if parts.len() != job.items.len() {
+            bail!("batch line count mismatch");
+        }
+        Ok(parts)
+    }
+
     fn one(&self, text: &str, source: crate::types::Lang, target: crate::types::Lang) -> Result<String> {
+        let translated = self.request(text, source, target)?;
+        if translated.trim().is_empty() {
+            // Fall back to the source so a page never ends up blank.
+            return Ok(text.to_string());
+        }
+        Ok(translated)
+    }
+
+    fn request(&self, text: &str, source: crate::types::Lang, target: crate::types::Lang) -> Result<String> {
         let url = format!(
             "https://translate.googleapis.com/translate_a/single?client=gtx&sl={}&tl={}&dt=t&q={}",
             source.iso(),
@@ -51,10 +82,6 @@ impl GoogleTranslator {
             if let Some(t) = seg.get(0).and_then(|t| t.as_str()) {
                 translated.push_str(t);
             }
-        }
-        if translated.trim().is_empty() {
-            // Fall back to the source so a page never ends up blank.
-            return Ok(text.to_string());
         }
         Ok(translated)
     }
