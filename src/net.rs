@@ -26,6 +26,21 @@ fn brief(body: &str) -> String {
     t.chars().take(400).collect()
 }
 
+/// Quota exhaustion and bad credentials never heal by retrying; fail fast so
+/// callers can fall back to another engine immediately.
+fn is_fatal_quota_or_auth(status: u16, body: &str) -> bool {
+    (status == 401 || status == 403 || status == 429)
+        && [
+            "insufficient_quota",
+            "credit_balance_exhausted",
+            "invalid_api_key",
+            "incorrect api key",
+            "invalid x-api-key",
+        ]
+        .iter()
+        .any(|marker| body.contains(marker))
+}
+
 pub fn post_json<B, R>(
     url: &str,
     bearer: Option<&str>,
@@ -53,6 +68,9 @@ where
                         .with_context(|| format!("invalid JSON from {url}: {}", brief(&text)));
                 }
                 last = format!("HTTP {status}: {}", brief(&text));
+                if is_fatal_quota_or_auth(status.as_u16(), &text) {
+                    bail!("{url} -> {last}");
+                }
                 if !(status.as_u16() == 429 || status.is_server_error()) {
                     bail!("{url} -> {last}");
                 }
