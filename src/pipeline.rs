@@ -85,6 +85,83 @@ pub struct Pipeline {
     renderer: TextRenderer,
 }
 
+fn cluster_skipped_lines(mut lines: Vec<TextLine>) -> Vec<Vec<TextLine>> {
+    lines.sort_by_key(|l| (l.rect.y / 8, l.rect.x));
+    let mut clusters: Vec<Vec<TextLine>> = Vec::new();
+    for line in lines {
+        let mut target: Option<usize> = None;
+        for (i, cluster) in clusters.iter().enumerate() {
+            let union = cluster.iter().map(|l| l.rect).reduce(|a, b| a.union(&b)).unwrap();
+            let vertical_gap = line.rect.y as i64 - union.bottom() as i64;
+            let overlaps_x = !(line.rect.right() < union.x || union.right() < line.rect.x);
+            let threshold = (union.h.max(line.rect.h) as i64 * 3 / 2).max(12);
+            if vertical_gap >= -2 && vertical_gap <= threshold && overlaps_x {
+                target = Some(i);
+                break;
+            }
+        }
+        match target {
+            Some(i) => clusters[i].push(line),
+            None => clusters.push(vec![line]),
+        }
+    }
+    clusters
+}
+
+fn padded_union(group: &[TextLine]) -> Rect {
+    let union = group.iter().map(|l| l.rect).reduce(|a, b| a.union(&b)).unwrap();
+    let pad_x = (union.h / 2).max(6);
+    let pad_y = (union.h / 4).max(4);
+    Rect::new(
+        union.x.saturating_sub(pad_x),
+        union.y.saturating_sub(pad_y),
+        union.w + pad_x * 2,
+        union.h + pad_y * 2,
+    )
+}
+
+/// Fills [rect] with the median colour of its border surroundings (used for
+/// synthetic bubbles that have no detection mask to fill from).
+fn fill_rect_with_border_color(page: &mut RgbaImage, rect: Rect) {
+    let (w, h) = (page.width(), page.height());
+    let r = rect.clamp(w, h);
+    if r.w == 0 || r.h == 0 {
+        return;
+    }
+    let inset = 2u32;
+    let x0 = r.x.saturating_sub(inset);
+    let x1 = (r.right() + inset).min(w);
+    let y0 = r.y.saturating_sub(inset);
+    let y1 = (r.bottom() + inset).min(h);
+    let mut samples: Vec<[u8; 3]> = Vec::new();
+    for x in x0..x1 {
+        for y in [y0, y1.saturating_sub(1)] {
+            let p = page.get_pixel(x, y).0;
+            samples.push([p[0], p[1], p[2]]);
+        }
+    }
+    for y in y0..y1 {
+        for x in [x0, x1.saturating_sub(1)] {
+            let p = page.get_pixel(x, y).0;
+            samples.push([p[0], p[1], p[2]]);
+        }
+    }
+    if samples.is_empty() {
+        return;
+    }
+    let mut color = [0u8; 3];
+    for channel in 0..3 {
+        let mut values: Vec<u8> = samples.iter().map(|s| s[channel]).collect();
+        values.sort_unstable();
+        color[channel] = values[values.len() / 2];
+    }
+    for y in r.y..r.bottom() {
+        for x in r.x..r.right() {
+            page.put_pixel(x, y, image::Rgba([color[0], color[1], color[2], 255]));
+        }
+    }
+}
+
 impl Pipeline {
     pub fn new(cfg: Config) -> Result<Self> {
         cfg.validate()?;
@@ -118,11 +195,11 @@ impl Pipeline {
         img: &RgbaImage,
         lines: Vec<TextLine>,
     ) -> Result<PageOutput> {
-        let detection = detect::detect(img, &self.cfg.detect);
+        let mut detection = detect::detect(img, &self.cfg.detect);
 
         // Assign each OCR line to the bubble that contains it.
         let mut groups: Vec<Vec<TextLine>> = vec![Vec::new(); detection.bubbles.len()];
-        let mut skipped_lines = 0usize;
+        let mut skipped: Vec<TextLine> = Vec::new();
         for line in lines {
             if line.text.trim().is_empty() {
                 continue;
@@ -132,8 +209,15 @@ impl Pipeline {
             for (i, bubble) in detection.bubbles.iter().enumerate() {
                 let ratio = line.rect.overlap_ratio(&bubble.rect);
                 // OCR boxes often overshoot the bubble outline, so a line also
-                // belongs to a bubble when its centre falls inside it.
-                let score = if bubble.rect.contains(cx, cy) {
+                // belongs to a bubble when its centre falls inside it (small
+                // inflation covers boxes spilling past the outline).
+                let inflated = Rect::new(
+                    bubble.rect.x.saturating_sub(bubble.rect.w / 8),
+                    bubble.rect.y.saturating_sub(bubble.rect.h / 8),
+                    bubble.rect.w + bubble.rect.w / 4,
+                    bubble.rect.h + bubble.rect.h / 4,
+                );
+                let score = if inflated.contains(cx, cy) {
                     ratio.max(0.6)
                 } else {
                     ratio
@@ -144,8 +228,25 @@ impl Pipeline {
             }
             match best {
                 Some((i, _)) => groups[i].push(line),
-                None => skipped_lines += 1,
+                None => skipped.push(line),
             }
+        }
+
+        // Lines no detected bubble claimed (coloured bubbles, free-floating
+        // text) still get translated: cluster them into synthetic bubbles so
+        // nothing on the page is left untranslated.
+        let synthetic_from = detection.bubbles.len();
+        let mut next_id = detection.bubbles.last().map(|b| b.id + 1).unwrap_or(0);
+        for group in cluster_skipped_lines(std::mem::take(&mut skipped)) {
+            let rect = padded_union(&group);
+            detection.bubbles.push(Bubble {
+                id: next_id,
+                label: 0,
+                rect,
+                area: rect.area() as u32,
+            });
+            next_id += 1;
+            groups.push(group);
         }
 
         let mut sources: Vec<String> = Vec::new();
@@ -168,7 +269,7 @@ impl Pipeline {
             *text = translate::apply_glossary(text, &self.cfg.translate.glossary);
         }
 
-        self.finish_page(img, detection, sources, targets, translations, skipped_lines)
+        self.finish_page(img, detection, sources, targets, translations, synthetic_from, 0)
     }
 
     /// Re-renders a page with caller-supplied translations matched to detected
@@ -202,7 +303,8 @@ impl Pipeline {
                 translations.push(items[i].translation.clone());
             }
         }
-        self.finish_page(img, detection, sources, targets, translations, 0)
+        let real_count = detection.bubbles.len();
+        self.finish_page(img, detection, sources, targets, translations, real_count, 0)
     }
 
     fn finish_page(
@@ -212,6 +314,7 @@ impl Pipeline {
         sources: Vec<String>,
         targets: Vec<usize>,
         translations: Vec<String>,
+        synthetic_from: usize,
         skipped_lines: usize,
     ) -> Result<PageOutput> {
         let rtl = self.cfg.target_lang.is_rtl();
@@ -219,12 +322,23 @@ impl Pipeline {
         let mut reports = Vec::with_capacity(targets.len());
 
         if !targets.is_empty() {
-            let affected: Vec<Bubble> = targets
-                .iter()
-                .map(|i| detection.bubbles[*i])
-                .collect();
-
             if !self.cfg.inpaint.mode.eq(&crate::config::InpaintMode::None) {
+                // Synthetic bubbles (from unassigned lines) have no detection
+                // mask; fill them flat with their border colour instead.
+                for (slot, bubble_index) in targets.iter().enumerate() {
+                    if *bubble_index >= synthetic_from && !translations[slot].trim().is_empty() {
+                        fill_rect_with_border_color(&mut out, detection.bubbles[*bubble_index].rect);
+                    }
+                }
+
+                // Bubbles whose translation came back empty keep their original
+                // lettering rather than being cleaned to a blank bubble.
+                let affected: Vec<Bubble> = targets
+                    .iter()
+                    .enumerate()
+                    .filter(|(slot, i)| **i < synthetic_from && !translations[*slot].trim().is_empty())
+                    .map(|(_, i)| detection.bubbles[*i])
+                    .collect();
                 self.inpainter.inpaint(&mut out, &detection, &affected)?;
             }
 
