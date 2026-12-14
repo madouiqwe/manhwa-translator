@@ -14,8 +14,10 @@ use jni::sys::{jbyteArray, jfloat};
 use jni::JNIEnv;
 use serde::Deserialize;
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+
 use crate::config::{Config, OcrBackend, TranslateBackend};
-use crate::pipeline::Pipeline;
+use crate::pipeline::{BubbleResult, Pipeline, ProvidedBubble};
 use crate::types::{Rect, TextLine};
 
 #[derive(Debug, Deserialize)]
@@ -105,6 +107,182 @@ pub extern "system" fn Java_eu_kanade_tachiyomi_data_translate_PageTranslator_na
 }
 
 #[no_mangle]
+pub extern "system" fn Java_eu_kanade_tachiyomi_data_translate_PageTranslator_nativeTranslateWithData(
+    mut env: JNIEnv,
+    _this: JObject,
+    image: JByteArray,
+    lines_json: JString,
+    target_lang: JString,
+    source_lang: JString,
+    translator: JString,
+    font_path: JString,
+    font_scale: jfloat,
+    api_key: JString,
+) -> jni::sys::jstring {
+    let result = (|| -> Result<(Vec<u8>, Vec<BubbleResult>)> {
+        let encoded = env
+            .convert_byte_array(&image)
+            .map_err(|e| anyhow!("cannot read image bytes: {e}"))?;
+        let lines: String = env
+            .get_string(&lines_json)
+            .map_err(|e| anyhow!("cannot read OCR JSON: {e}"))?
+            .into();
+        let target: String = env
+            .get_string(&target_lang)
+            .map_err(|e| anyhow!("cannot read target language: {e}"))?
+            .into();
+        let source: String = env
+            .get_string(&source_lang)
+            .map_err(|e| anyhow!("cannot read source language: {e}"))?
+            .into();
+        let translator: String = env
+            .get_string(&translator)
+            .map_err(|e| anyhow!("cannot read translator: {e}"))?
+            .into();
+        let font: String = env
+            .get_string(&font_path)
+            .map_err(|e| anyhow!("cannot read font path: {e}"))?
+            .into();
+        let api_key: String = env
+            .get_string(&api_key)
+            .map_err(|e| anyhow!("cannot read API key: {e}"))?
+            .into();
+
+        translate_page_full(
+            &encoded,
+            &lines,
+            &target,
+            &source,
+            &translator,
+            &font,
+            font_scale,
+            &api_key,
+        )
+    })();
+
+    match result {
+        Ok((png, bubbles)) => {
+            let payload = serde_json::json!({
+                "pngBase64": STANDARD.encode(&png),
+                "bubbles": bubbles
+                    .iter()
+                    .map(|b| serde_json::json!({
+                        "rect": [b.rect.x, b.rect.y, b.rect.w, b.rect.h],
+                        "source": b.source,
+                        "translation": b.translation,
+                    }))
+                    .collect::<Vec<_>>(),
+            });
+            match env.new_string(payload.to_string()) {
+                Ok(s) => s.into_raw(),
+                Err(e) => {
+                    let _ = env.throw_new("java/lang/RuntimeException", format!("cannot return result: {e}"));
+                    std::ptr::null_mut()
+                }
+            }
+        }
+        Err(error) => {
+            let _ = env.throw_new("java/lang/RuntimeException", format!("{error:#}"));
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct EditBubble {
+    rect: [u32; 4],
+    source: String,
+    translation: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum EditDocument {
+    Bare(Vec<EditBubble>),
+    Wrapped { bubbles: Vec<EditBubble> },
+}
+
+fn parse_edited_bubbles(json: &str) -> Result<Vec<ProvidedBubble>> {
+    let doc: EditDocument =
+        serde_json::from_str(json).context("invalid edited bubbles JSON")?;
+    let wire = match doc {
+        EditDocument::Bare(v) => v,
+        EditDocument::Wrapped { bubbles } => bubbles,
+    };
+    Ok(wire
+        .into_iter()
+        .filter(|b| b.rect[2] > 0 && b.rect[3] > 0)
+        .map(|b| ProvidedBubble {
+            rect: Rect::new(b.rect[0], b.rect[1], b.rect[2], b.rect[3]),
+            source: b.source,
+            translation: b.translation,
+        })
+        .collect())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_eu_kanade_tachiyomi_data_translate_PageTranslator_nativeRenderEdited(
+    mut env: JNIEnv,
+    _this: JObject,
+    image: JByteArray,
+    bubbles_json: JString,
+    target_lang: JString,
+    font_path: JString,
+) -> jbyteArray {
+    let result = (|| -> Result<Vec<u8>> {
+        let encoded = env
+            .convert_byte_array(&image)
+            .map_err(|e| anyhow!("cannot read image bytes: {e}"))?;
+        let bubbles_text: String = env
+            .get_string(&bubbles_json)
+            .map_err(|e| anyhow!("cannot read bubbles JSON: {e}"))?
+            .into();
+        let target: String = env
+            .get_string(&target_lang)
+            .map_err(|e| anyhow!("cannot read target language: {e}"))?
+            .into();
+        let font: String = env
+            .get_string(&font_path)
+            .map_err(|e| anyhow!("cannot read font path: {e}"))?
+            .into();
+
+        let page: RgbaImage = image::load_from_memory(&encoded)
+            .context("cannot decode the page image")?
+            .to_rgba8();
+        let items = parse_edited_bubbles(&bubbles_text)?;
+
+        let mut cfg = Config::default();
+        cfg.target_lang = target.parse()?;
+        cfg.render.font = Some(PathBuf::from(font));
+        apply_android_render_tuning(&mut cfg, 1.0);
+        cfg.validate()?;
+
+        let pipeline = Pipeline::new(cfg)?;
+        let output = pipeline.process_page_with_translations(&page, &items)?;
+
+        let mut png = Vec::new();
+        DynamicImage::ImageRgba8(output.image)
+            .write_to(&mut std::io::Cursor::new(&mut png), ImageFormat::Png)
+            .context("cannot encode the edited page")?;
+        Ok(png)
+    })();
+
+    match result {
+        Ok(bytes) => match env.byte_array_from_slice(&bytes) {
+            Ok(array) => array.into_raw(),
+            Err(e) => {
+                let _ = env.throw_new("java/lang/RuntimeException", format!("cannot return image: {e}"));
+                std::ptr::null_mut()
+            }
+        },
+        Err(error) => {
+            let _ = env.throw_new("java/lang/RuntimeException", format!("{error:#}"));
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_eu_kanade_tachiyomi_data_translate_PageTranslator_nativeVersion(
     env: JNIEnv,
     _this: JObject,
@@ -115,7 +293,7 @@ pub extern "system" fn Java_eu_kanade_tachiyomi_data_translate_PageTranslator_na
     }
 }
 
-fn translate_page(
+fn translate_page_full(
     encoded: &[u8],
     lines_json: &str,
     target: &str,
@@ -124,7 +302,7 @@ fn translate_page(
     font: &str,
     font_scale: f32,
     api_key: &str,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, Vec<BubbleResult>)> {
     let page: RgbaImage = image::load_from_memory(encoded)
         .context("cannot decode the page image")?
         .to_rgba8();
@@ -160,10 +338,7 @@ fn translate_page(
     };
     // Phone-tuned typesetting: larger floor/ceiling and airier spacing than the
     // desktop defaults, which render Arabic too small inside bubbles.
-    cfg.render.min_font_size = (16.0 * scale).max(10.0);
-    cfg.render.max_font_size = (72.0 * scale).max(24.0);
-    cfg.render.padding_ratio = 0.14;
-    cfg.render.line_spacing = 1.35;
+    apply_android_render_tuning(&mut cfg, scale);
     cfg.validate()?;
 
     let pipeline = Pipeline::new(cfg)?;
@@ -173,7 +348,30 @@ fn translate_page(
     DynamicImage::ImageRgba8(output.image)
         .write_to(&mut std::io::Cursor::new(&mut png), ImageFormat::Png)
         .context("cannot encode the translated page")?;
-    Ok(png)
+    Ok((png, output.bubbles))
+}
+
+fn translate_page(
+    encoded: &[u8],
+    lines_json: &str,
+    target: &str,
+    source: &str,
+    translator: &str,
+    font: &str,
+    font_scale: f32,
+    api_key: &str,
+) -> Result<Vec<u8>> {
+    Ok(translate_page_full(
+        encoded, lines_json, target, source, translator, font, font_scale, api_key,
+    )?
+    .0)
+}
+
+fn apply_android_render_tuning(cfg: &mut Config, scale: f32) {
+    cfg.render.min_font_size = (16.0 * scale).max(10.0);
+    cfg.render.max_font_size = (72.0 * scale).max(24.0);
+    cfg.render.padding_ratio = 0.14;
+    cfg.render.line_spacing = 1.35;
 }
 
 fn parse_lines(json: &str) -> Result<Vec<TextLine>> {

@@ -62,6 +62,14 @@ pub struct BubbleResult {
     pub overflow: bool,
 }
 
+/// A bubble with a caller-supplied translation (in-reader editor re-render).
+#[derive(Debug, Clone)]
+pub struct ProvidedBubble {
+    pub rect: Rect,
+    pub source: String,
+    pub translation: String,
+}
+
 pub struct PageOutput {
     pub image: RgbaImage,
     pub detection: Detection,
@@ -160,6 +168,52 @@ impl Pipeline {
             *text = translate::apply_glossary(text, &self.cfg.translate.glossary);
         }
 
+        self.finish_page(img, detection, sources, targets, translations, skipped_lines)
+    }
+
+    /// Re-renders a page with caller-supplied translations matched to detected
+    /// bubbles by rect overlap (used by the in-reader translation editor).
+    pub fn process_page_with_translations(
+        &self,
+        img: &RgbaImage,
+        items: &[ProvidedBubble],
+    ) -> Result<PageOutput> {
+        let detection = detect::detect(img, &self.cfg.detect);
+        let mut sources: Vec<String> = Vec::new();
+        let mut targets: Vec<usize> = Vec::new();
+        let mut translations: Vec<String> = Vec::new();
+        for (bubble_index, bubble) in detection.bubbles.iter().enumerate() {
+            let (cx, cy) = bubble.rect.center();
+            let mut best: Option<(usize, f32)> = None;
+            for (i, item) in items.iter().enumerate() {
+                let ratio = item.rect.overlap_ratio(&bubble.rect);
+                let score = if item.rect.contains(cx, cy) {
+                    ratio.max(0.6)
+                } else {
+                    ratio
+                };
+                if score >= 0.3 && best.map(|(_, r)| score > r).unwrap_or(true) {
+                    best = Some((i, score));
+                }
+            }
+            if let Some((i, _)) = best {
+                sources.push(items[i].source.clone());
+                targets.push(bubble_index);
+                translations.push(items[i].translation.clone());
+            }
+        }
+        self.finish_page(img, detection, sources, targets, translations, 0)
+    }
+
+    fn finish_page(
+        &self,
+        img: &RgbaImage,
+        detection: Detection,
+        sources: Vec<String>,
+        targets: Vec<usize>,
+        translations: Vec<String>,
+        skipped_lines: usize,
+    ) -> Result<PageOutput> {
         let rtl = self.cfg.target_lang.is_rtl();
         let mut out = img.clone();
         let mut reports = Vec::with_capacity(targets.len());
