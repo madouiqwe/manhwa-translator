@@ -2,18 +2,29 @@
 //! backends. Kept blocking: the pipeline is CPU-bound per page and every
 //! caller runs on its own worker thread.
 
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
-fn client(timeout_secs: u64) -> Result<reqwest::blocking::Client> {
-    reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(timeout_secs.max(1)))
+/// Shared client: its connection pool keeps the TLS session to the translation
+/// endpoint alive between pages. Building a fresh client per page forced a TCP
+/// and TLS handshake every time (hundreds of milliseconds on mobile).
+fn client() -> Result<&'static reqwest::blocking::Client> {
+    static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c);
+    }
+    let built = reqwest::blocking::Client::builder()
         .user_agent(concat!("manhwa-translator/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(15))
+        .pool_idle_timeout(Duration::from_secs(90))
         .build()
-        .context("cannot build HTTP client")
+        .context("cannot build HTTP client")?;
+    let _ = CLIENT.set(built);
+    CLIENT.get().context("cannot build HTTP client")
 }
 
 fn backoff(attempt: u32) {
@@ -52,10 +63,11 @@ where
     B: Serialize + ?Sized,
     R: DeserializeOwned,
 {
-    let c = client(timeout_secs)?;
+    let c = client()?;
+    let timeout = Duration::from_secs(timeout_secs.max(1));
     let mut last = String::new();
     for attempt in 0..=retries {
-        let mut req = c.post(url).json(body);
+        let mut req = c.post(url).timeout(timeout).json(body);
         if let Some(token) = bearer {
             req = req.bearer_auth(token);
         }
@@ -94,10 +106,11 @@ pub fn post_form<R>(
 where
     R: DeserializeOwned,
 {
-    let c = client(timeout_secs)?;
+    let c = client()?;
+    let timeout = Duration::from_secs(timeout_secs.max(1));
     let mut last = String::new();
     for attempt in 0..=retries {
-        let mut req = c.post(url).form(form);
+        let mut req = c.post(url).timeout(timeout).form(form);
         if let Some(token) = bearer {
             req = req.bearer_auth(token);
         }
@@ -124,10 +137,11 @@ where
 }
 
 pub fn get_text(url: &str, timeout_secs: u64, retries: u32) -> Result<String> {
-    let c = client(timeout_secs)?;
+    let c = client()?;
+    let timeout = Duration::from_secs(timeout_secs.max(1));
     let mut last = String::new();
     for attempt in 0..=retries {
-        match c.get(url).send() {
+        match c.get(url).timeout(timeout).send() {
             Ok(resp) => {
                 let status = resp.status();
                 let text = resp.text().unwrap_or_default();
@@ -149,10 +163,11 @@ pub fn get_text(url: &str, timeout_secs: u64, retries: u32) -> Result<String> {
 }
 
 pub fn get_bytes(url: &str, timeout_secs: u64, retries: u32) -> Result<Vec<u8>> {
-    let c = client(timeout_secs)?;
+    let c = client()?;
+    let timeout = Duration::from_secs(timeout_secs.max(1));
     let mut last = String::new();
     for attempt in 0..=retries {
-        match c.get(url).send() {
+        match c.get(url).timeout(timeout).send() {
             Ok(resp) => {
                 let status = resp.status();
                 if status.is_success() {

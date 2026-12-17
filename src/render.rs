@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{anyhow, Context, Result};
 use fontdue::{Font, FontSettings};
@@ -88,9 +88,34 @@ pub struct TextLayout {
     pub overflow: bool,
 }
 
-pub struct TextRenderer {
+/// Font bytes and the parsed fontdue table, shared across pages: reading and
+/// parsing an Arabic TTF costs tens of milliseconds that should not be paid
+/// again for every page.
+struct FontData {
     data: Vec<u8>,
     font: Font,
+}
+
+static FONT_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<FontData>>>> = OnceLock::new();
+
+fn load_font(path: &Path) -> Result<Arc<FontData>> {
+    let cache = FONT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().ok().and_then(|m| m.get(path).cloned()) {
+        return Ok(hit);
+    }
+    let data = std::fs::read(path)
+        .with_context(|| format!("cannot read font {}", path.display()))?;
+    let font = Font::from_bytes(data.clone(), FontSettings::default())
+        .map_err(|e| anyhow!("cannot parse font {}: {e}", path.display()))?;
+    let loaded = Arc::new(FontData { data, font });
+    if let Ok(mut map) = cache.lock() {
+        map.insert(path.to_path_buf(), loaded.clone());
+    }
+    Ok(loaded)
+}
+
+pub struct TextRenderer {
+    font: Arc<FontData>,
     preferred_size: Option<f32>,
     min_size: f32,
     max_size: f32,
@@ -106,10 +131,7 @@ pub struct TextRenderer {
 impl TextRenderer {
     pub fn new(cfg: &RenderConfig) -> Result<Self> {
         let path = resolve_font(cfg.font.as_deref())?;
-        let data = std::fs::read(&path)
-            .with_context(|| format!("cannot read font {}", path.display()))?;
-        let font = Font::from_bytes(data.clone(), FontSettings::default())
-            .map_err(|e| anyhow!("cannot parse font {}: {e}", path.display()))?;
+        let font = load_font(&path)?;
         let fill = parse_hex_color(&cfg.text_color)?;
         let stroke = if cfg.stroke_width > 0 {
             Some((parse_hex_color(&cfg.stroke_color)?, cfg.stroke_width))
@@ -117,7 +139,6 @@ impl TextRenderer {
             None
         };
         Ok(Self {
-            data,
             font,
             preferred_size: cfg.font_size,
             min_size: cfg.min_font_size,
@@ -150,7 +171,7 @@ impl TextRenderer {
         if text.is_empty() || size <= 0.0 {
             return Shaped::default();
         }
-        let Some(face) = Face::from_slice(&self.data, 0) else {
+        let Some(face) = Face::from_slice(&self.font.data, 0) else {
             return Shaped::default();
         };
         let upem = face.units_per_em() as f32;
@@ -263,7 +284,7 @@ impl TextRenderer {
     }
 
     fn metrics(&self, size: f32) -> (f32, f32) {
-        match self.font.horizontal_line_metrics(size) {
+        match self.font.font.horizontal_line_metrics(size) {
             Some(m) => (m.ascent, m.new_line_size.max(size)),
             None => (size * 0.8, size * 1.2),
         }
@@ -384,7 +405,7 @@ impl TextRenderer {
 
             for glyph in &shaped.glyphs {
                 let (metrics, bitmap) =
-                    self.font.rasterize_indexed(glyph.id.min(u16::MAX as u32) as u16, layout.size);
+                    self.font.font.rasterize_indexed(glyph.id.min(u16::MAX as u32) as u16, layout.size);
                 if metrics.width == 0 || metrics.height == 0 {
                     continue;
                 }
