@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::net;
 use crate::translate::{TranslateJob, Translator};
+use crate::types::Lang;
 
 pub struct OpenAiTranslator {
     pub base_url: String,
@@ -158,17 +159,29 @@ impl Translator for OpenAiTranslator {
 impl OpenAiTranslator {
     fn system_prompt(&self, job: &TranslateJob) -> String {
         let mut p = format!(
-            "You are a professional manhwa/webtoon translator. Translate every segment from {} into {}.\n\
+            "You are a professional manhwa/webtoon localizer. Translate every requested segment from {} into {}.\n\
              Rules:\n\
-             - Preserve the meaning, tone, register, humour, subtext and each character's voice.\n\
-             - Fit a speech bubble: keep lines short, avoid unnecessary repetition, never explain.\n\
-             - Keep names, honorifics, onomatopoeia and punctuation conventions natural for {} comics.\n\
-             - Translate every segment exactly once; never merge, split or reorder them.\n\
+             - Write natural, idiomatic {} that reads like a published comic, never a stiff word-for-word gloss.\n\
+             - Preserve the meaning, tone, register, humour, subtext, relationships and each character's voice.\n\
+             - Keep names, honorifics, titles and recurring terms consistent; never add explanations or drop information.\n\
+             - Keep each line concise enough to fit a speech bubble; cut filler instead of padding the line.\n\
+             - Use the dialogue context to resolve pronouns, speaker changes and continuity, but translate only the segments in `segments`.\n\
+             - Translate every segment exactly once with its original `id`; never merge, split or reorder segments.\n\
              - Return STRICT JSON only, no markdown: {{\"translations\":[{{\"id\":0,\"text\":\"...\"}}]}}",
             job.source.name(),
             job.target.name(),
             job.target.name()
         );
+        if job.target == Lang::Ar {
+            p.push_str(
+                "\n\nArabic dialogue rules:\n\
+                 - Write clear, fluent Modern Standard Arabic with the rhythm of natural comic dialogue; avoid literal calques and stacked synonyms.\n\
+                 - Translate idioms, particles and interjections by their function in the scene, not their dictionary wording; for example render \"by the way\" as «بالمناسبة», not «بهذه المناسبة».\n\
+                 - Use standard Arabic punctuation (؟ ، ؛ …) and familiar Arabic forms for names.\n\
+                 - Match the speaker's register: formal stays formal, rude stays blunt and direct, without archaic or bookish phrasing.\n\
+                 - Keep translations compact; do not add words the source does not imply.",
+            );
+        }
         if !self.glossary.is_empty() {
             p.push_str("\n\nGlossary (source => required translation):\n");
             for (source, target) in &self.glossary {
@@ -203,5 +216,30 @@ mod tests {
     fn strips_fences() {
         assert_eq!(strip_code_fence("```json\n{\"a\":1}\n```"), "{\"a\":1}");
         assert_eq!(strip_code_fence("{\"a\":1}"), "{\"a\":1}");
+    }
+
+    #[test]
+    fn arabic_target_gets_natural_dialogue_rules() {
+        let translator = OpenAiTranslator {
+            base_url: "http://localhost".into(),
+            api_key: None,
+            model: "test".into(),
+            temperature: 0.2,
+            glossary: BTreeMap::new(),
+            style_prompt: None,
+            timeout_secs: 1,
+            retries: 0,
+        };
+        let job = |target| TranslateJob {
+            source: Lang::Ko,
+            target,
+            items: vec!["테스트".into()],
+            context: None,
+        };
+        let arabic = translator.system_prompt(&job(Lang::Ar));
+        assert!(arabic.contains("Arabic dialogue rules"));
+        assert!(arabic.contains("بالمناسبة"));
+        let english = translator.system_prompt(&job(Lang::En));
+        assert!(!english.contains("Arabic dialogue rules"));
     }
 }
