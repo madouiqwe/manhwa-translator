@@ -126,8 +126,8 @@ fn is_watermark(text: &str) -> bool {
         || lower.contains(".org")
 }
 
-/// Dark text on light bubbles, light text on dark ones (narration boxes).
-fn text_color_for(bg: [u8; 4]) -> [u8; 4] {
+/// Relative luminance (WCAG 2) of an sRGB colour.
+fn relative_luminance(color: [u8; 4]) -> f32 {
     fn linear(c: u8) -> f32 {
         let s = c as f32 / 255.0;
         if s <= 0.04045 {
@@ -136,48 +136,62 @@ fn text_color_for(bg: [u8; 4]) -> [u8; 4] {
             ((s + 0.055) / 1.055).powf(2.4)
         }
     }
-    let luminance = 0.2126 * linear(bg[0]) + 0.7152 * linear(bg[1]) + 0.0722 * linear(bg[2]);
-    if luminance > 0.4 {
-        [17, 17, 17, 255]
+    0.2126 * linear(color[0]) + 0.7152 * linear(color[1]) + 0.0722 * linear(color[2])
+}
+
+/// Pick near-black or warm-white ink by WCAG contrast against the bubble fill.
+/// Never reuses the outline colour, so tinted borders cannot tint the text.
+fn text_color_for(bg: [u8; 4]) -> [u8; 4] {
+    const DARK: [u8; 4] = [17, 17, 17, 255];
+    const LIGHT: [u8; 4] = [245, 240, 230, 255];
+    let contrast = |a: f32, b: f32| (a.max(b) + 0.05) / (a.min(b) + 0.05);
+    let bg_l = relative_luminance(bg);
+    if contrast(bg_l, relative_luminance(DARK)) >= contrast(bg_l, relative_luminance(LIGHT)) {
+        DARK
     } else {
-        [245, 240, 230, 255]
+        LIGHT
     }
 }
 
-fn border_median_color(page: &RgbaImage, rect: Rect) -> [u8; 4] {
+/// Most common colour inside [rect]: used as the fill for synthetic bubbles so
+/// the colour of a bubble outline next to the text box does not leak into the
+/// background or the ink choice.
+fn region_dominant_color(page: &RgbaImage, rect: Rect) -> [u8; 4] {
+    const B: usize = 32;
     let (w, h) = (page.width(), page.height());
     let r = rect.clamp(w, h);
     if r.w == 0 || r.h == 0 {
         return [255, 255, 255, 255];
     }
-    let inset = 2u32;
-    let x0 = r.x.saturating_sub(inset);
-    let x1 = (r.right() + inset).min(w);
-    let y0 = r.y.saturating_sub(inset);
-    let y1 = (r.bottom() + inset).min(h);
-    let mut samples: Vec<[u8; 3]> = Vec::new();
-    for x in x0..x1 {
-        for y in [y0, y1.saturating_sub(1)] {
+    let mut count = vec![0u32; B * B * B];
+    let mut sums = vec![[0u64; 3]; B * B * B];
+    for y in r.y..r.bottom() {
+        for x in r.x..r.right() {
             let p = page.get_pixel(x, y).0;
-            samples.push([p[0], p[1], p[2]]);
+            let k = ((p[0] as usize >> 3) * B + (p[1] as usize >> 3)) * B + (p[2] as usize >> 3);
+            count[k] += 1;
+            sums[k][0] += p[0] as u64;
+            sums[k][1] += p[1] as u64;
+            sums[k][2] += p[2] as u64;
         }
     }
-    for y in y0..y1 {
-        for x in [x0, x1.saturating_sub(1)] {
-            let p = page.get_pixel(x, y).0;
-            samples.push([p[0], p[1], p[2]]);
-        }
-    }
-    if samples.is_empty() {
+    let best = count
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, c)| **c)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let n = count[best];
+    if n == 0 {
         return [255, 255, 255, 255];
     }
-    let mut color = [255u8; 4];
-    for channel in 0..3 {
-        let mut values: Vec<u8> = samples.iter().map(|s| s[channel]).collect();
-        values.sort_unstable();
-        color[channel] = values[values.len() / 2];
-    }
-    color
+    let n = n as u64;
+    [
+        (sums[best][0] / n) as u8,
+        (sums[best][1] / n) as u8,
+        (sums[best][2] / n) as u8,
+        255,
+    ]
 }
 
 fn fill_rect_solid(page: &mut RgbaImage, rect: Rect, color: [u8; 4]) {
@@ -188,6 +202,17 @@ fn fill_rect_solid(page: &mut RgbaImage, rect: Rect, color: [u8; 4]) {
             page.put_pixel(x, y, image::Rgba(color));
         }
     }
+}
+
+fn page_context(items: &[String]) -> Option<String> {
+    if items.len() < 2 {
+        return None;
+    }
+    let mut context = String::from("Dialogue on this manhwa page, in reading order:\n");
+    for (index, item) in items.iter().enumerate() {
+        context.push_str(&format!("{}. {}\n", index + 1, item.replace('\n', " ")));
+    }
+    Some(context)
 }
 
 fn cluster_skipped_lines(mut lines: Vec<TextLine>) -> Vec<Vec<TextLine>> {
@@ -406,7 +431,7 @@ impl Pipeline {
                             detection.bubbles[bubble_index].label,
                         )
                     } else {
-                        border_median_color(img, detection.bubbles[bubble_index].rect)
+                        region_dominant_color(img, detection.bubbles[bubble_index].rect)
                     }
                 })
                 .collect();
@@ -494,13 +519,16 @@ impl Pipeline {
         if items.is_empty() {
             return Ok(Vec::new());
         }
+        // Prompt-driven backends get the whole page's dialogue as context so
+        // pronouns, speaker switches and continuity survive per-chunk requests.
+        let context = page_context(items);
         let mut out = Vec::with_capacity(items.len());
         for chunk in items.chunks(self.cfg.translate.batch_size.max(1)) {
             let job = TranslateJob {
                 source: self.cfg.source_lang,
                 target: self.cfg.target_lang,
                 items: chunk.to_vec(),
-                context: self.cfg.translate.style_prompt.clone(),
+                context: context.clone(),
             };
             let mut part = self
                 .translator
@@ -824,6 +852,7 @@ impl PageOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::Rgba;
 
     #[test]
     fn sentence_case_restores_sentence_starts() {
@@ -846,5 +875,35 @@ mod tests {
     fn text_colour_flips_on_dark_backgrounds() {
         assert_eq!(text_color_for([255, 255, 255, 255]), [17, 17, 17, 255]);
         assert_eq!(text_color_for([10, 10, 10, 255]), [245, 240, 230, 255]);
+        assert_eq!(text_color_for([255, 220, 80, 255]), [17, 17, 17, 255]);
+        assert_eq!(text_color_for([38, 17, 60, 255]), [245, 240, 230, 255]);
+    }
+
+    #[test]
+    fn synthetic_background_uses_text_box_fill_not_its_outline() {
+        let mut img = RgbaImage::from_pixel(120, 120, Rgba([38, 17, 60, 255]));
+        for y in 10..110 {
+            for x in 10..110 {
+                img.put_pixel(x, y, Rgba([255, 255, 255, 255]));
+            }
+        }
+        // Original dark lettering inside the bubble must not become the fill.
+        for y in 45..55 {
+            for x in 30..90 {
+                img.put_pixel(x, y, Rgba([15, 15, 15, 255]));
+            }
+        }
+        let bg = region_dominant_color(&img, Rect::new(25, 30, 70, 40));
+        assert_eq!(&bg[..3], &[255, 255, 255]);
+        assert_eq!(text_color_for(bg), [17, 17, 17, 255]);
+    }
+
+    #[test]
+    fn page_context_lists_ordered_dialogue() {
+        let lines = vec!["First line".to_string(), "Second\nline".to_string()];
+        let context = page_context(&lines).unwrap();
+        assert!(context.contains("1. First line"));
+        assert!(context.contains("2. Second line"));
+        assert!(page_context(&lines[..1]).is_none());
     }
 }
