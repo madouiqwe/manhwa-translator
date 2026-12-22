@@ -228,11 +228,20 @@ fn region_dominant_color(page: &RgbaImage, rect: Rect) -> [u8; 4] {
     ]
 }
 
-fn fill_rect_solid(page: &mut RgbaImage, rect: Rect, color: [u8; 4]) {
+/// Fill [rect] but leave pixels inside [exclude] untouched.
+fn fill_rect_solid_excluding(
+    page: &mut RgbaImage,
+    rect: Rect,
+    color: [u8; 4],
+    exclude: &[Rect],
+) {
     let (w, h) = (page.width(), page.height());
     let r = rect.clamp(w, h);
     for y in r.y..r.bottom() {
         for x in r.x..r.right() {
+            if exclude.iter().any(|e| e.contains(x, y)) {
+                continue;
+            }
             page.put_pixel(x, y, image::Rgba(color));
         }
     }
@@ -366,14 +375,25 @@ impl Pipeline {
         let mut next_id = detection.bubbles.last().map(|b| b.id + 1).unwrap_or(0);
         for group in cluster_skipped_lines(std::mem::take(&mut skipped)) {
             let rect = padded_union(&group);
-            detection.bubbles.push(Bubble {
-                id: next_id,
-                label: 0,
-                rect,
-                area: rect.area() as u32,
-            });
-            next_id += 1;
-            groups.push(group);
+            // A cluster whose padded rect overlaps a detected bubble belongs
+            // to that bubble: a synthetic bubble there would overwrite the
+            // bubble's already drawn content.
+            if let Some(index) =
+                (0..detection.bubbles.len()).find(|&i| rect.intersection(&detection.bubbles[i].rect).is_some())
+            {
+                for line in group {
+                    groups[index].push(line);
+                }
+            } else {
+                detection.bubbles.push(Bubble {
+                    id: next_id,
+                    label: 0,
+                    rect,
+                    area: rect.area() as u32,
+                });
+                next_id += 1;
+                groups.push(group);
+            }
         }
 
         let mut sources: Vec<String> = Vec::new();
@@ -475,9 +495,20 @@ impl Pipeline {
             if !self.cfg.inpaint.mode.eq(&crate::config::InpaintMode::None) {
                 // Synthetic bubbles (from unassigned lines) have no detection
                 // mask; fill them flat with their border colour instead.
+                // Other bubbles' rects are excluded so the fill cannot erase
+                // already cleaned or drawn content there.
                 for (slot, bubble_index) in targets.iter().enumerate() {
                     if *bubble_index >= synthetic_from && !translations[slot].trim().is_empty() {
-                        fill_rect_solid(&mut out, detection.bubbles[*bubble_index].rect, bg_colors[slot]);
+                        let exclude: Vec<Rect> = detection.bubbles.iter().enumerate()
+                            .filter(|(i, _)| *i != *bubble_index)
+                            .map(|(_, b)| b.rect)
+                            .collect();
+                        fill_rect_solid_excluding(
+                            &mut out,
+                            detection.bubbles[*bubble_index].rect,
+                            bg_colors[slot],
+                            &exclude,
+                        );
                     }
                 }
 
@@ -492,22 +523,19 @@ impl Pipeline {
                 self.inpainter.inpaint(&mut out, &detection, &affected)?;
             }
 
+            // Pass 1: lay out every translation and compute its draw area.
+            struct Prepared {
+                slot: usize,
+                layout: crate::render::TextLayout,
+                draw_area: Rect,
+            }
+            let mut prepared: Vec<Prepared> = Vec::new();
             for (slot, bubble_index) in targets.iter().enumerate() {
                 let bubble = detection.bubbles[*bubble_index];
                 let translation = translations[slot].clone();
-
                 if translation.trim().is_empty() {
-                    reports.push(BubbleResult {
-                        id: bubble.id,
-                        rect: bubble.rect,
-                        source: sources[slot].clone(),
-                        translation,
-                        font_size: 0.0,
-                        overflow: false,
-                    });
                     continue;
                 }
-
                 let layout = self.renderer.layout(&translation, bubble.rect, rtl);
                 let mut draw_area = bubble.rect;
                 if layout.overflow {
@@ -523,22 +551,62 @@ impl Pipeline {
                         grown_w,
                         grown_h,
                     );
-                    fill_rect_solid(&mut out, draw_area, bg_colors[slot]);
                 }
+                prepared.push(Prepared { slot, layout, draw_area });
+            }
+
+            // Pass 2: grown background fills. They run before any text is
+            // drawn and are clipped so they cannot overwrite another
+            // bubble's area (an earlier fill used to erase other bubbles'
+            // already drawn text).
+            for p in &prepared {
+                if !p.layout.overflow {
+                    continue;
+                }
+                let exclude: Vec<Rect> = prepared
+                    .iter()
+                    .filter(|q| q.slot != p.slot)
+                    .map(|q| q.draw_area)
+                    .collect();
+                fill_rect_solid_excluding(&mut out, p.draw_area, bg_colors[p.slot], &exclude);
+            }
+
+            // Pass 3: draw every translation.
+            for p in &prepared {
                 self.renderer.draw_with_color(
                     &mut out,
-                    draw_area,
-                    &layout,
+                    p.draw_area,
+                    &p.layout,
                     rtl,
-                    text_color_for(bg_colors[slot]),
+                    text_color_for(bg_colors[p.slot]),
                 )?;
+            }
+
+            for (slot, bubble_index) in targets.iter().enumerate() {
+                let bubble = detection.bubbles[*bubble_index];
+                let translation = translations[slot].clone();
+                if translation.trim().is_empty() {
+                    reports.push(BubbleResult {
+                        id: bubble.id,
+                        rect: bubble.rect,
+                        source: sources[slot].clone(),
+                        translation,
+                        font_size: 0.0,
+                        overflow: false,
+                    });
+                    continue;
+                }
+                let p = prepared
+                    .iter()
+                    .find(|p| p.slot == slot)
+                    .expect("prepared for a non-empty translation");
                 reports.push(BubbleResult {
                     id: bubble.id,
                     rect: bubble.rect,
                     source: sources[slot].clone(),
                     translation,
-                    font_size: layout.size,
-                    overflow: layout.overflow,
+                    font_size: p.layout.size,
+                    overflow: p.layout.overflow,
                 });
             }
         }
@@ -966,5 +1034,19 @@ mod tests {
         assert!(is_watermark("someuser_42"));
         assert!(!is_watermark("where are you going?"));
         assert!(!is_watermark("الفتيات تنظر"));
+    }
+
+    #[test]
+    fn fill_exclusion_keeps_other_rects() {
+        let mut img = RgbaImage::from_pixel(20, 20, Rgba([255, 255, 255, 255]));
+        let exclude = Rect::new(5, 5, 10, 10);
+        fill_rect_solid_excluding(
+            &mut img,
+            Rect::new(0, 0, 20, 20),
+            [0, 0, 0, 255],
+            &[exclude],
+        );
+        assert_eq!(img.get_pixel(8, 8).0, [255, 255, 255, 255]);
+        assert_eq!(img.get_pixel(15, 15).0, [0, 0, 0, 255]);
     }
 }
