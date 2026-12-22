@@ -118,12 +118,46 @@ fn to_sentence_case(text: &str) -> String {
 /// Scan credits and site addresses are left untouched instead of translated.
 fn is_watermark(text: &str) -> bool {
     let lower = text.to_lowercase();
-    lower.contains("www.")
+    if lower.contains("www.")
         || lower.contains("http://")
         || lower.contains("https://")
         || lower.contains(".com")
         || lower.contains(".net")
         || lower.contains(".org")
+    {
+        return true;
+    }
+    // Scan credits and usernames (e.g. "naim41") carry no non-ASCII letters.
+    if !text.chars().any(|c| c.is_alphabetic() && (c as u32) > 127) {
+        if text.chars().any(|c| c.is_ascii_digit() || c == '_' || c == '@') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Drop OCR lines that repeat another line: tiled OCR (and box inflation)
+/// can return the same text with overlapping boxes.
+fn dedupe_lines(lines: Vec<TextLine>) -> Vec<TextLine> {
+    let mut kept: Vec<TextLine> = Vec::new();
+    for line in lines {
+        let duplicate = kept.iter().any(|k| k.text.trim() == line.text.trim() && rects_look_alike(&k, &line));
+        if !duplicate {
+            kept.push(line);
+        }
+    }
+    kept
+}
+
+/// Two lines are near-identical when their boxes overlap or their centres
+/// are within a few pixels.
+fn rects_look_alike(a: &TextLine, b: &TextLine) -> bool {
+    if a.rect.intersection(&b.rect).map(|i| i.area() > 0).unwrap_or(false) {
+        return true;
+    }
+    let (ax, ay) = a.rect.center();
+    let (bx, by) = b.rect.center();
+    ax.abs_diff(bx) <= 16 && ay.abs_diff(by) <= 16
 }
 
 /// Relative luminance (WCAG 2) of an sRGB colour.
@@ -286,6 +320,8 @@ impl Pipeline {
         img: &RgbaImage,
         lines: Vec<TextLine>,
     ) -> Result<PageOutput> {
+        // Tiled OCR and inflated boxes can return the same line twice.
+        let lines = dedupe_lines(lines);
         let mut detection = detect::detect(img, &self.cfg.detect);
 
         // Assign each OCR line to the bubble that contains it.
@@ -905,5 +941,30 @@ mod tests {
         assert!(context.contains("1. First line"));
         assert!(context.contains("2. Second line"));
         assert!(page_context(&lines[..1]).is_none());
+    }
+
+    fn line(rect: Rect, text: &str) -> TextLine {
+        TextLine::new(rect, text)
+    }
+
+    #[test]
+    fn duplicate_ocr_lines_are_dropped() {
+        let lines = vec![
+            line(Rect::new(0, 0, 50, 20), "الفتيات"),
+            line(Rect::new(5, 2, 50, 20), "الفتيات"),
+            line(Rect::new(200, 0, 50, 20), "الفتيات"),
+        ];
+        let kept = dedupe_lines(lines);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].text, "الفتيات");
+        assert_eq!(kept[1].rect, Rect::new(200, 0, 50, 20));
+    }
+
+    #[test]
+    fn scan_credit_usernames_are_watermarks() {
+        assert!(is_watermark("naim41"));
+        assert!(is_watermark("someuser_42"));
+        assert!(!is_watermark("where are you going?"));
+        assert!(!is_watermark("الفتيات تنظر"));
     }
 }
