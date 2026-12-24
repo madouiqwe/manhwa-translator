@@ -137,11 +137,11 @@ fn is_watermark(text: &str) -> bool {
 }
 
 /// Drop OCR lines that repeat another line: tiled OCR (and box inflation)
-/// can return the same text with overlapping boxes.
+/// can return the same text with overlapping or nearby boxes.
 fn dedupe_lines(lines: Vec<TextLine>) -> Vec<TextLine> {
     let mut kept: Vec<TextLine> = Vec::new();
     for line in lines {
-        let duplicate = kept.iter().any(|k| k.text.trim() == line.text.trim() && rects_look_alike(&k, &line));
+        let duplicate = kept.iter().any(|k| lines_look_alike(k, &line));
         if !duplicate {
             kept.push(line);
         }
@@ -149,15 +149,39 @@ fn dedupe_lines(lines: Vec<TextLine>) -> Vec<TextLine> {
     kept
 }
 
-/// Two lines are near-identical when their boxes overlap or their centres
-/// are within a few pixels.
-fn rects_look_alike(a: &TextLine, b: &TextLine) -> bool {
-    if a.rect.intersection(&b.rect).map(|i| i.area() > 0).unwrap_or(false) {
-        return true;
+fn normalize_ocr_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ").trim().to_string()
+}
+
+fn lines_look_alike(a: &TextLine, b: &TextLine) -> bool {
+    let ta = normalize_ocr_text(&a.text);
+    let tb = normalize_ocr_text(&b.text);
+    if ta.is_empty() || tb.is_empty() {
+        return false;
     }
     let (ax, ay) = a.rect.center();
     let (bx, by) = b.rect.center();
-    ax.abs_diff(bx) <= 16 && ay.abs_diff(by) <= 16
+    let close = ax.abs_diff(bx) <= 32 && ay.abs_diff(by) <= 32;
+    let overlap = a
+        .rect
+        .intersection(&b.rect)
+        .map(|i| i.area() > 0)
+        .unwrap_or(false);
+    let same_band = ay.abs_diff(by) <= (a.rect.h.max(b.rect.h) / 2 + 4)
+        && !(a.rect.right() + 8 < b.rect.x || b.rect.right() + 8 < a.rect.x);
+
+    if ta == tb {
+        return close || overlap || same_band;
+    }
+
+    // OCR can vary punctuation/whitespace slightly for the same line.
+    let shorter = ta.chars().count().min(tb.chars().count());
+    let longer = ta.chars().count().max(tb.chars().count());
+    let prefix_similar = shorter >= 4 && (ta.starts_with(&tb) || tb.starts_with(&ta) || ta.contains(&tb) || tb.contains(&ta));
+    if prefix_similar && (overlap || close || same_band) && shorter * 10 >= longer * 7 {
+        return true;
+    }
+    false
 }
 
 /// Relative luminance (WCAG 2) of an sRGB colour.
@@ -422,7 +446,43 @@ impl Pipeline {
             *text = translate::apply_glossary(text, &self.cfg.translate.glossary);
         }
 
-        self.finish_page(img, detection, sources, targets, translations, synthetic_from, 0)
+        // Drop duplicate targets that would draw the same translation into the
+        // same area (can happen with overlapping OCR detections).
+        let mut keep = vec![true; targets.len()];
+        for i in 0..targets.len() {
+            if !keep[i] {
+                continue;
+            }
+            for j in (i + 1)..targets.len() {
+                if !keep[j] {
+                    continue;
+                }
+                let ri = detection.bubbles[targets[i]].rect;
+                let rj = detection.bubbles[targets[j]].rect;
+                let overlap = ri.intersection(&rj).map(|r| r.area()).unwrap_or(0);
+                let min_area = ri.area().min(rj.area()).max(1);
+                let rects_close = overlap * 10 >= min_area * 6
+                    || (ri.center().0.abs_diff(rj.center().0) <= 24 && ri.center().1.abs_diff(rj.center().1) <= 24);
+                let ti = normalize_ocr_text(&translations[i]);
+                let tj = normalize_ocr_text(&translations[j]);
+                let same_text = !ti.is_empty() && ti == tj;
+                if same_text && rects_close {
+                    keep[j] = false;
+                }
+            }
+        }
+        let mut ds = Vec::new();
+        let mut dt = Vec::new();
+        let mut dr = Vec::new();
+        for (idx, k) in keep.into_iter().enumerate() {
+            if k {
+                ds.push(sources[idx].clone());
+                dt.push(targets[idx]);
+                dr.push(translations[idx].clone());
+            }
+        }
+
+        self.finish_page(img, detection, ds, dt, dr, synthetic_from, 0)
     }
 
     /// Re-renders a page with caller-supplied translations matched to detected
@@ -1026,6 +1086,17 @@ mod tests {
         assert_eq!(kept.len(), 2);
         assert_eq!(kept[0].text, "الفتيات");
         assert_eq!(kept[1].rect, Rect::new(200, 0, 50, 20));
+    }
+
+    #[test]
+    fn near_duplicate_ocr_lines_are_dropped() {
+        let lines = vec![
+            line(Rect::new(0, 0, 80, 20), "لماذا تنظر إليّ"),
+            line(Rect::new(2, 1, 82, 20), "لماذا تنظر إلي"),
+            line(Rect::new(0, 120, 80, 20), "لماذا تنظر إليّ"),
+        ];
+        let kept = dedupe_lines(lines);
+        assert_eq!(kept.len(), 2);
     }
 
     #[test]
