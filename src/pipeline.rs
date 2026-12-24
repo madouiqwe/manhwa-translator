@@ -16,7 +16,7 @@ use crate::inpaint::{self, Inpainter};
 use crate::ocr::{self, OcrEngine};
 use crate::render::TextRenderer;
 use crate::translate::{self, TranslateJob, Translator};
-use crate::types::{Rect, TextLine};
+use crate::types::{Lang, Rect, TextLine};
 
 #[derive(Debug, Clone, Default)]
 pub struct RunOptions {
@@ -127,13 +127,75 @@ fn is_watermark(text: &str) -> bool {
     {
         return true;
     }
-    // Scan credits and usernames (e.g. "naim41") carry no non-ASCII letters.
-    if !text.chars().any(|c| c.is_alphabetic() && (c as u32) > 127) {
-        if text.chars().any(|c| c.is_ascii_digit() || c == '_' || c == '@') {
-            return true;
-        }
+    // Scan credits and usernames (e.g. "naim41") are standalone tokens with
+    // digits/underscores and no non-ASCII letters. Dialogue that merely
+    // mentions a number ("I have 2 apples") must still be translated.
+    let trimmed = text.trim();
+    let single_token = !trimmed.chars().any(char::is_whitespace);
+    single_token
+        && !trimmed
+            .chars()
+            .any(|c| c.is_alphabetic() && (c as u32) > 127)
+        && trimmed
+            .chars()
+            .any(|c| c.is_ascii_digit() || c == '_' || c == '@')
+}
+
+/// OCR often reads stylised lettering, sound effects or artwork as symbol and
+/// digit soup (for example `:osll9gs8`). Translating and drawing that noise
+/// only leaves garbage in a bubble, so drop those lines before grouping.
+fn is_ocr_noise(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.contains('\u{FFFD}') {
+        return true;
     }
-    false
+    let chars: Vec<char> = trimmed
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    if chars.is_empty() {
+        return true;
+    }
+    let total = chars.len();
+    let letters = chars.iter().filter(|c| c.is_alphabetic()).count();
+    let digits = chars.iter().filter(|c| c.is_ascii_digit()).count();
+    let symbols = total - letters - digits;
+    if letters == 0 {
+        return true;
+    }
+    if digits + symbols >= 2 && letters * 2 < total {
+        return true;
+    }
+    let one_token = !trimmed.chars().any(char::is_whitespace);
+    one_token && digits >= 2 && symbols >= 1 && letters >= 2
+}
+
+fn is_arabic_letter(c: char) -> bool {
+    let code = c as u32;
+    (0x0600..=0x06FF).contains(&code)
+        || (0x0750..=0x077F).contains(&code)
+        || (0x08A0..=0x08FF).contains(&code)
+        || (0xFB50..=0xFDFF).contains(&code)
+        || (0xFE70..=0xFEFF).contains(&code)
+}
+
+/// A translator can echo back OCR garbage (mixed Latin/digits with a stray
+/// Arabic word) or fail to translate at all. Drawing that over the bubble is
+/// worse than leaving the original lettering, so reject it for Arabic.
+fn translation_looks_valid(text: &str, target_lang: Lang) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if target_lang != Lang::Ar {
+        return trimmed.chars().any(|c| c.is_alphabetic());
+    }
+    let letters: Vec<char> = trimmed.chars().filter(|c| c.is_alphabetic()).collect();
+    if letters.is_empty() {
+        return false;
+    }
+    let arabic = letters.iter().filter(|c| is_arabic_letter(**c)).count();
+    arabic * 2 >= letters.len()
 }
 
 /// Drop OCR lines that repeat another line: tiled OCR (and box inflation)
@@ -282,28 +344,86 @@ fn page_context(items: &[String]) -> Option<String> {
     Some(context)
 }
 
-fn cluster_skipped_lines(mut lines: Vec<TextLine>) -> Vec<Vec<TextLine>> {
+fn rect_gap(a: Rect, b: Rect) -> (i64, i64) {
+    let gap_x = if a.right() < b.x {
+        (b.x - a.right()) as i64
+    } else if b.right() < a.x {
+        (a.x - b.right()) as i64
+    } else {
+        0
+    };
+    let gap_y = if a.bottom() < b.y {
+        (b.y - a.bottom()) as i64
+    } else if b.bottom() < a.y {
+        (a.y - b.bottom()) as i64
+    } else {
+        0
+    };
+    (gap_x, gap_y)
+}
+
+fn lines_form_block(a: &TextLine, b: &TextLine) -> bool {
+    let (ar, br) = (a.rect, b.rect);
+    let min_h = ar.h.min(br.h).max(1) as i64;
+    let max_h = ar.h.max(br.h).max(1) as i64;
+    let min_w = ar.w.min(br.w).max(1) as i64;
+
+    let overlap_y = ar.bottom().min(br.bottom()) as i64 - ar.y.max(br.y) as i64;
+    let overlap_x = ar.right().min(br.right()) as i64 - ar.x.max(br.x) as i64;
+    let (gap_x, gap_y) = rect_gap(ar, br);
+
+    // Words/fragments on the same visual line, or stacked lines of the same
+    // paragraph, belong together even when OCR returned them separately.
+    // The gap stays tighter than a bubble gutter so separate bubbles stay
+    // apart.
+    let same_line = overlap_y * 2 >= min_h && gap_x <= max_h;
+    let stacked = overlap_x * 5 >= min_w && gap_y <= max_h;
+    same_line || stacked
+}
+
+fn cluster_skipped_lines(lines: Vec<TextLine>) -> Vec<Vec<TextLine>> {
+    let mut lines = lines;
     lines.sort_by_key(|l| (l.rect.y / 8, l.rect.x));
-    let mut clusters: Vec<Vec<TextLine>> = Vec::new();
-    for line in lines {
-        let mut target: Option<usize> = None;
-        for (i, cluster) in clusters.iter().enumerate() {
-            let union = cluster.iter().map(|l| l.rect).reduce(|a, b| a.union(&b)).unwrap();
-            let vertical_gap = line.rect.y as i64 - union.bottom() as i64;
-            let overlaps_x = !(line.rect.right() < union.x || union.right() < line.rect.x);
-            let min_line_h = cluster.iter().map(|l| l.rect.h).min().unwrap_or(line.rect.h);
-            let threshold = (min_line_h.min(line.rect.h) as f32 * 0.8) as i64;
-            if vertical_gap >= -2 && vertical_gap <= threshold && overlaps_x {
-                target = Some(i);
-                break;
+    let count = lines.len();
+    let mut parent: Vec<usize> = (0..count).collect();
+
+    fn find(parent: &mut [usize], mut index: usize) -> usize {
+        while parent[index] != index {
+            parent[index] = parent[parent[index]];
+            index = parent[index];
+        }
+        index
+    }
+
+    for i in 0..count {
+        for j in (i + 1)..count {
+            if lines_form_block(&lines[i], &lines[j]) {
+                let ri = find(&mut parent, i);
+                let rj = find(&mut parent, j);
+                if ri != rj {
+                    parent[rj] = ri;
+                }
             }
         }
-        match target {
-            Some(i) => clusters[i].push(line),
-            None => clusters.push(vec![line]),
+    }
+
+    let mut groups: Vec<Vec<TextLine>> = Vec::new();
+    let mut group_index: std::collections::HashMap<usize, usize> =
+        std::collections::HashMap::new();
+    for (i, line) in lines.into_iter().enumerate() {
+        let root = find(&mut parent, i);
+        match group_index.get(&root) {
+            Some(&index) => groups[index].push(line),
+            None => {
+                group_index.insert(root, groups.len());
+                groups.push(vec![line]);
+            }
         }
     }
-    clusters
+    for group in &mut groups {
+        group.sort_by_key(|l| (l.rect.y / 8, l.rect.x));
+    }
+    groups
 }
 
 fn padded_union(group: &[TextLine]) -> Rect {
@@ -354,7 +474,10 @@ impl Pipeline {
         lines: Vec<TextLine>,
     ) -> Result<PageOutput> {
         // Tiled OCR and inflated boxes can return the same line twice.
-        let lines = dedupe_lines(lines);
+        let lines: Vec<TextLine> = dedupe_lines(lines)
+            .into_iter()
+            .filter(|line| !is_ocr_noise(&line.text))
+            .collect();
         let mut detection = detect::detect(img, &self.cfg.detect);
 
         // Assign each OCR line to the bubble that contains it.
@@ -446,9 +569,12 @@ impl Pipeline {
             *text = translate::apply_glossary(text, &self.cfg.translate.glossary);
         }
 
-        // Drop duplicate targets that would draw the same translation into the
-        // same area (can happen with overlapping OCR detections).
-        let mut keep = vec![true; targets.len()];
+        // Drop duplicate or invalid targets that would draw garbage into the
+        // bubble (can happen with overlapping OCR detections or echoed noise).
+        let mut keep: Vec<bool> = translations
+            .iter()
+            .map(|translation| translation_looks_valid(translation, self.cfg.target_lang))
+            .collect();
         for i in 0..targets.len() {
             if !keep[i] {
                 continue;
@@ -1104,7 +1230,44 @@ mod tests {
         assert!(is_watermark("naim41"));
         assert!(is_watermark("someuser_42"));
         assert!(!is_watermark("where are you going?"));
+        assert!(!is_watermark("I have 2 apples"));
         assert!(!is_watermark("الفتيات تنظر"));
+    }
+
+    #[test]
+    fn ocr_noise_lines_are_recognised() {
+        assert!(is_ocr_noise(":osll9gs8"));
+        assert!(is_ocr_noise(".oo\"25"));
+        assert!(is_ocr_noise("..."));
+        assert!(is_ocr_noise("???"));
+        assert!(!is_ocr_noise("شكرا لك"));
+        assert!(!is_ocr_noise("Where are you going?"));
+        assert!(!is_ocr_noise("W-WHAT?!"));
+        assert!(!is_ocr_noise("Chapter 12"));
+    }
+
+    #[test]
+    fn invalid_target_translations_are_dropped() {
+        assert!(translation_looks_valid("شكرا لك", Lang::Ar));
+        assert!(translation_looks_valid("حسناً OK", Lang::Ar));
+        assert!(!translation_looks_valid(":osll9gs8 دما", Lang::Ar));
+        assert!(!translation_looks_valid("osll9gs8", Lang::Ar));
+        assert!(!translation_looks_valid("", Lang::Ar));
+        assert!(translation_looks_valid("Hello", Lang::En));
+    }
+
+    #[test]
+    fn side_by_side_ocr_fragments_stay_in_one_block() {
+        let lines = vec![
+            line(Rect::new(0, 0, 40, 20), "Why"),
+            line(Rect::new(48, 2, 50, 20), "not?"),
+            line(Rect::new(10, 26, 60, 20), "Because"),
+            line(Rect::new(400, 300, 50, 20), "Far away"),
+        ];
+        let clusters = cluster_skipped_lines(lines);
+        assert_eq!(clusters.len(), 2);
+        let block = clusters.iter().find(|c| c.len() > 1).unwrap();
+        assert_eq!(block.len(), 3);
     }
 
     #[test]
