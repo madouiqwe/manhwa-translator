@@ -372,12 +372,11 @@ fn lines_form_block(a: &TextLine, b: &TextLine) -> bool {
     let overlap_x = ar.right().min(br.right()) as i64 - ar.x.max(br.x) as i64;
     let (gap_x, gap_y) = rect_gap(ar, br);
 
-    // Words/fragments on the same visual line, or stacked lines of the same
-    // paragraph, belong together even when OCR returned them separately.
-    // The gap stays tighter than a bubble gutter so separate bubbles stay
-    // apart.
-    let same_line = overlap_y * 2 >= min_h && gap_x <= max_h;
-    let stacked = overlap_x * 5 >= min_w && gap_y <= max_h;
+    // OCR fragments can retain wider word gaps than a complete recognition pass.
+    // Use a forgiving paragraph distance while text left in separate bubbles
+    // remains distinct through the bubble assignment pass.
+    let same_line = overlap_y * 2 >= min_h && gap_x <= max_h * 2;
+    let stacked = overlap_x * 4 >= min_w && gap_y <= max_h * 2;
     same_line || stacked
 }
 
@@ -428,13 +427,13 @@ fn cluster_skipped_lines(lines: Vec<TextLine>) -> Vec<Vec<TextLine>> {
 
 fn padded_union(group: &[TextLine]) -> Rect {
     let union = group.iter().map(|l| l.rect).reduce(|a, b| a.union(&b)).unwrap();
-    let pad_x = (union.h / 2).max(6);
-    let pad_y = (union.h / 4).max(4);
+    let pad_x = (union.h / 2).max(10);
+    let pad_y = (union.h / 2).max(8);
     Rect::new(
         union.x.saturating_sub(pad_x),
         union.y.saturating_sub(pad_y),
-        union.w + pad_x * 2,
-        union.h + pad_y * 2,
+        (union.w + pad_x * 2).max(56),
+        (union.h + pad_y * 2).max(56),
     )
 }
 
@@ -491,14 +490,15 @@ impl Pipeline {
             let mut best: Option<(usize, f32)> = None;
             for (i, bubble) in detection.bubbles.iter().enumerate() {
                 let ratio = line.rect.overlap_ratio(&bubble.rect);
-                // OCR boxes often overshoot the bubble outline, so a line also
-                // belongs to a bubble when its centre falls inside it (small
-                // inflation covers boxes spilling past the outline).
+                // OCR boxes often overshoot a bubble outline. Inflate more for
+                // narrow coloured bubbles and speech near their border.
+                let inflate_x = (bubble.rect.w / 6).max(12);
+                let inflate_y = (bubble.rect.h / 5).max(12);
                 let inflated = Rect::new(
-                    bubble.rect.x.saturating_sub(bubble.rect.w / 8),
-                    bubble.rect.y.saturating_sub(bubble.rect.h / 8),
-                    bubble.rect.w + bubble.rect.w / 4,
-                    bubble.rect.h + bubble.rect.h / 4,
+                    bubble.rect.x.saturating_sub(inflate_x),
+                    bubble.rect.y.saturating_sub(inflate_y),
+                    bubble.rect.w + inflate_x * 2,
+                    bubble.rect.h + inflate_y * 2,
                 );
                 let score = if inflated.contains(cx, cy) {
                     ratio.max(0.6)
@@ -1254,6 +1254,29 @@ mod tests {
         assert!(!translation_looks_valid("osll9gs8", Lang::Ar));
         assert!(!translation_looks_valid("", Lang::Ar));
         assert!(translation_looks_valid("Hello", Lang::En));
+    }
+
+    #[test]
+    fn wider_fragment_gaps_stay_in_one_block() {
+        let lines = vec![
+            line(Rect::new(0, 0, 50, 20), "WOW"),
+            line(Rect::new(90, 2, 60, 20), "THICK"),
+            line(Rect::new(10, 28, 70, 20), "BUTT"),
+        ];
+        let clusters = cluster_skipped_lines(lines);
+        assert_eq!(clusters.len(), 1);
+        assert_eq!(clusters[0].len(), 3);
+    }
+
+    #[test]
+    fn synthetic_patch_is_larger_than_fragment_box() {
+        let group = vec![
+            line(Rect::new(100, 100, 40, 20), "HELLO"),
+            line(Rect::new(150, 102, 50, 20), "WORLD"),
+        ];
+        let rect = padded_union(&group);
+        assert!(rect.w >= 120);
+        assert!(rect.h >= 56);
     }
 
     #[test]
