@@ -177,28 +177,35 @@ impl TextRenderer {
         let upem = face.units_per_em() as f32;
         let scale = if upem > 0.0 { size / upem } else { 1.0 };
 
-        let mut buffer = UnicodeBuffer::new();
-        buffer.push_str(text);
-        buffer.set_direction(if rtl {
-            Direction::RightToLeft
+        let runs = if rtl {
+            visual_runs(text)
         } else {
-            Direction::LeftToRight
-        });
-        // Only fills in unset properties, so the explicit direction survives.
-        buffer.guess_segment_properties();
-
-        let out = rustybuzz::shape(&face, &[], buffer);
+            vec![(text, false)]
+        };
         let mut x = 0.0f32;
-        let mut glyphs = Vec::with_capacity(out.glyph_infos().len());
-        for (info, pos) in out.glyph_infos().iter().zip(out.glyph_positions().iter()) {
-            glyphs.push(PositionedGlyph {
-                id: info.glyph_id,
-                x: x + pos.x_offset as f32 * scale,
-                dy: pos.y_offset as f32 * scale,
+        let mut glyphs = Vec::new();
+        for (run, run_rtl) in runs {
+            let mut buffer = UnicodeBuffer::new();
+            buffer.push_str(run);
+            buffer.set_direction(if run_rtl {
+                Direction::RightToLeft
+            } else {
+                Direction::LeftToRight
             });
-            // HarfBuzz emits visual order with positive advances for both
-            // directions, so a single running pen is correct.
-            x += pos.x_advance as f32 * scale;
+            // Only fills in unset properties, so the explicit direction survives.
+            buffer.guess_segment_properties();
+
+            let out = rustybuzz::shape(&face, &[], buffer);
+            for (info, pos) in out.glyph_infos().iter().zip(out.glyph_positions().iter()) {
+                glyphs.push(PositionedGlyph {
+                    id: info.glyph_id,
+                    x: x + pos.x_offset as f32 * scale,
+                    dy: pos.y_offset as f32 * scale,
+                });
+                // HarfBuzz emits visual order with positive advances for both
+                // directions, so a single running pen is correct.
+                x += pos.x_advance as f32 * scale;
+            }
         }
         Shaped { glyphs, width: x }
     }
@@ -446,6 +453,54 @@ impl TextRenderer {
     }
 }
 
+/// Splits a right-to-left line into direction runs, ordered left to right.
+/// HarfBuzz shapes one direction at a time, so Latin words and numbers inside
+/// Arabic would otherwise come out mirrored.
+fn visual_runs(line: &str) -> Vec<(&str, bool)> {
+    let mut ltr_spans: Vec<(usize, usize)> = Vec::new();
+    let mut open = false;
+    for (start, ch) in line.char_indices() {
+        let end = start + ch.len_utf8();
+        if is_ltr(ch) {
+            match ltr_spans.last_mut() {
+                Some(span) if open => span.1 = end,
+                _ => ltr_spans.push((start, end)),
+            }
+            open = true;
+        } else if ch == '%' {
+            if let Some(span) = ltr_spans.last_mut().filter(|span| span.1 == start) {
+                span.1 = end;
+            }
+        } else if is_rtl_letter(ch) {
+            open = false;
+        }
+    }
+
+    let mut runs = Vec::new();
+    let mut done = 0;
+    for (start, end) in ltr_spans {
+        if start > done {
+            runs.push((&line[done..start], true));
+        }
+        runs.push((&line[start..end], false));
+        done = end;
+    }
+    if done < line.len() {
+        runs.push((&line[done..], true));
+    }
+    runs.reverse();
+    runs
+}
+
+fn is_ltr(ch: char) -> bool {
+    ch.is_numeric() || (ch.is_alphabetic() && !is_rtl_letter(ch))
+}
+
+fn is_rtl_letter(ch: char) -> bool {
+    ch.is_alphabetic()
+        && matches!(ch, '\u{0590}'..='\u{08FF}' | '\u{FB1D}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFF}')
+}
+
 fn tokenize(text: &str) -> (Vec<String>, &'static str) {
     if text.chars().any(char::is_whitespace) {
         (
@@ -510,6 +565,16 @@ mod tests {
         // Visual order: the last logical character (م) is drawn leftmost, so
         // the first glyph must not be the isolated form of the first letter.
         assert!(!shaped.glyphs.is_empty());
+    }
+
+    #[test]
+    fn latin_words_inside_arabic_stay_left_to_right() {
+        assert_eq!(
+            visual_runs("مملكة Kino Kingdom، قبيلة"),
+            [("، قبيلة", true), ("Kino Kingdom", false), ("مملكة ", true)],
+        );
+        assert_eq!(visual_runs("خصم 50%"), [("50%", false), ("خصم ", true)]);
+        assert_eq!(visual_runs("Whipper"), [("Whipper", false)]);
     }
 
     #[test]
