@@ -362,6 +362,13 @@ fn rect_gap(a: Rect, b: Rect) -> (i64, i64) {
     (gap_x, gap_y)
 }
 
+/// Two rects are near when the gap between them is within one line height
+/// or one line width, so OCR fragments of the same bubble merge into it.
+fn rects_near(a: &Rect, b: &Rect) -> bool {
+    let (gap_x, gap_y) = rect_gap(*a, *b);
+    gap_x <= a.w.max(b.w) as i64 && gap_y <= a.h.max(b.h) as i64
+}
+
 fn lines_form_block(a: &TextLine, b: &TextLine) -> bool {
     let (ar, br) = (a.rect, b.rect);
     let min_h = ar.h.min(br.h).max(1) as i64;
@@ -518,6 +525,7 @@ impl Pipeline {
         // Lines no detected bubble claimed (coloured bubbles, free-floating
         // text) still get translated: cluster them into synthetic bubbles so
         // nothing on the page is left untranslated.
+        let (w, h) = (img.width(), img.height());
         let synthetic_from = detection.bubbles.len();
         let mut next_id = detection.bubbles.last().map(|b| b.id + 1).unwrap_or(0);
         for group in cluster_skipped_lines(std::mem::take(&mut skipped)) {
@@ -531,6 +539,18 @@ impl Pipeline {
                 for line in group {
                     groups[index].push(line);
                 }
+            } else if let Some(index) =
+                (0..detection.bubbles.len()).find(|&i| rects_near(&rect, &detection.bubbles[i].rect))
+            {
+                // OCR split one bubble into several boxes (coloured or
+                // badly outlined). Merge them into the detected bubble so
+                // the whole bubble is cleaned and lettered once.
+                for line in group {
+                    groups[index].push(line);
+                }
+                let bubble = &mut detection.bubbles[index];
+                bubble.rect = bubble.rect.union(&rect).clamp(w, h);
+                bubble.area = bubble.rect.area() as u32;
             } else {
                 detection.bubbles.push(Bubble {
                     id: next_id,
@@ -1277,6 +1297,15 @@ mod tests {
         let rect = padded_union(&group);
         assert!(rect.w >= 120);
         assert!(rect.h >= 56);
+    }
+
+    #[test]
+    fn rects_near_merges_fragment_boxes_with_their_bubble() {
+        let bubble = Rect::new(0, 0, 100, 40);
+        let fragment = Rect::new(110, 5, 50, 20);
+        assert!(rects_near(&fragment, &bubble));
+        let far = Rect::new(500, 500, 50, 20);
+        assert!(!rects_near(&far, &bubble));
     }
 
     #[test]
