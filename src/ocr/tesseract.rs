@@ -21,6 +21,7 @@ pub struct TesseractOcr {
     pub psm: u8,
     pub min_confidence: f32,
     pub upscale: f32,
+    pub enhance: bool,
 }
 
 impl OcrEngine for TesseractOcr {
@@ -29,8 +30,10 @@ impl OcrEngine for TesseractOcr {
     }
 
     fn recognize(&self, page: &RgbaImage, _source: Option<&Path>) -> Result<Vec<TextLine>> {
-        let scale = if self.upscale > 1.0 { self.upscale } else { 1.0 };
-        let working = imageops::resize(page, scale);
+        // OCR gets an enhanced working copy (upscale + contrast +
+        // sharpen); the page itself stays untouched for the later
+        // stages, and boxes are scaled back by the effective factor.
+        let (working, scale) = imageops::enhance_for_ocr(page, self.upscale, self.enhance);
 
         let tmp = std::env::temp_dir().join(format!(
             "manhwa-ocr-{}-{}.png",

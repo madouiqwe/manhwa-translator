@@ -54,18 +54,32 @@ impl Translator for GoogleTranslator {
         if job.items.iter().all(|t| !t.trim().is_empty()) {
             match self.batched_clients5(job) {
                 Ok(out) => return Ok(out),
-                Err(e) => errors.push(format!("clients5: {e}")),
+                Err(e) => {
+                    log::warn!("google clients5 failed ({e}); trying single endpoint");
+                    errors.push(format!("clients5: {e}"))
+                }
             }
             // 2. Classic single endpoint, joined with newlines.
             match self.batched_single(job) {
                 Ok(out) => return Ok(out),
-                Err(e) => errors.push(format!("single: {e}")),
+                Err(e) => {
+                    log::warn!("google single failed ({e}); falling back to MyMemory");
+                    errors.push(format!("single: {e}"))
+                }
             }
         }
 
         // 3. Independent keyless service (MyMemory).
         match self.mymemory_batch(job) {
-            Ok(out) => return Ok(out),
+            Ok(out) => {
+                if !errors.is_empty() {
+                    log::warn!(
+                        "google endpoints failed ({}); MyMemory fallback used",
+                        errors.join("; ")
+                    );
+                }
+                return Ok(out);
+            }
             Err(e) => errors.push(format!("mymemory: {e}")),
         }
 
@@ -206,8 +220,11 @@ impl GoogleTranslator {
     fn one(&self, text: &str, source: Lang, target: Lang) -> Result<String> {
         let translated = self.single_request(text, source, target)?;
         if translated.trim().is_empty() {
-            // Fall back to the source so a page never ends up blank.
-            return Ok(text.to_string());
+            // Never silently hand back the source text as its own
+            // "translation": that drew English into Arabic bubbles and
+            // reported success. Fail loudly so the caller warns and
+            // keeps the original lettering.
+            bail!("empty translation for segment");
         }
         Ok(translated)
     }

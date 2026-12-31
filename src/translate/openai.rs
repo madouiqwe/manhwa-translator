@@ -82,6 +82,10 @@ impl Translator for OpenAiTranslator {
         "openai"
     }
 
+    fn supports_context(&self) -> bool {
+        true
+    }
+
     fn translate(&self, job: &TranslateJob) -> Result<Vec<String>> {
         if job.items.is_empty() {
             return Ok(Vec::new());

@@ -85,9 +85,36 @@ struct TranslateArgs {
     /// Skip pages that already exist in the output folder.
     #[arg(long)]
     skip_existing: bool,
+    /// Do not resume an interrupted chapter (default: resume, reusing
+    /// pages already finished and checkpointed).
+    #[arg(long)]
+    no_resume: bool,
+    /// Write the chapter report (translated/skipped/warnings per page)
+    /// as JSON to this file.
+    #[arg(long, value_name = "FILE")]
+    report: Option<PathBuf>,
     /// Glossary file, one `source = target` per line.
     #[arg(long, value_name = "FILE")]
     glossary: Option<PathBuf>,
+    /// Do not send the page dialogue as context (OpenAI backend).
+    #[arg(long)]
+    no_context: bool,
+    /// Do not use the local translation cache.
+    #[arg(long)]
+    no_cache: bool,
+    /// Translation cache file (default: under the user cache directory).
+    #[arg(long, value_name = "FILE")]
+    cache_file: Option<PathBuf>,
+    /// Preview only this page (1-based) of the chapter: writes a single
+    /// preview image and never the final archive/folder output.
+    #[arg(long, value_name = "PAGE")]
+    preview: Option<usize>,
+    /// Do not detect coloured/gradient bubbles (bright paper only).
+    #[arg(long)]
+    no_colored_bubbles: bool,
+    /// Do not contrast-stretch/sharpen the OCR working copy.
+    #[arg(long)]
+    no_ocr_enhance: bool,
 }
 
 #[derive(Args)]
@@ -128,19 +155,35 @@ fn run_translate(args: TranslateArgs) -> Result<()> {
         debug: args.debug,
         jobs: args.jobs.max(1),
         skip_existing: args.skip_existing,
+        resume: !args.no_resume,
+        preview_page: args.preview,
     };
     let stats = pipeline.run(&args.input, &out, &options)?;
 
-    println!(
-        "pages={} bubbles={} translated={} skipped_lines={} output={}",
-        stats.pages,
-        stats.bubbles,
-        stats.translated_bubbles,
-        stats.skipped_lines,
-        out.display()
-    );
+    for line in stats.summary_lines() {
+        println!("{line}");
+    }
+    if args.preview.is_some() {
+        println!("preview only: chapter output not written (see warning above)");
+    } else {
+        println!("output={}", out.display());
+    }
+    if let Some(report_path) = &args.report {
+        let text = serde_json::to_string_pretty(&stats.chapter_report())?;
+        std::fs::write(report_path, text)
+            .with_context(|| format!("cannot write report {}", report_path.display()))?;
+        println!("report={}", report_path.display());
+    }
     for error in &stats.errors {
         println!("  error: {error}");
+    }
+    // A run where pages failed must not exit 0: scripts and CI read the
+    // exit code, not the summary line.
+    if !stats.errors.is_empty() {
+        bail!(
+            "{} page(s) failed; see errors above",
+            stats.errors.len()
+        );
     }
     Ok(())
 }
@@ -153,9 +196,8 @@ fn run_detect(args: DetectArgs) -> Result<()> {
     cfg.validate()?;
     let bytes = std::fs::read(&args.input)
         .with_context(|| format!("cannot read {}", args.input.display()))?;
-    let img = image::load_from_memory(&bytes)
-        .with_context(|| format!("cannot decode {}", args.input.display()))?
-        .to_rgba8();
+    let img = imageops::decode_rgba_limited(&bytes)
+        .with_context(|| format!("cannot decode {}", args.input.display()))?;
     let detection = detect::detect(&img, &cfg.detect);
 
     let report = serde_json::json!({
@@ -188,9 +230,22 @@ fn run_doctor(args: DoctorArgs) -> Result<()> {
     println!("manhwa-translator {}", env!("CARGO_PKG_VERSION"));
     println!("target language : {}", cfg.target_lang.name());
 
-    match render::resolve_font(cfg.render.font.as_deref()) {
-        Ok(p) => println!("font            : ok  {}", p.display()),
-        Err(e) => println!("font            : MISSING  {e}"),
+    let mut problems: Vec<String> = Vec::new();
+    match render::resolve_font_for(cfg.render.font.as_deref(), cfg.target_lang) {
+        Ok(choice) => {
+            println!(
+                "font            : ok  {} (Arabic coverage {:.0}%)",
+                choice.path.display(),
+                render::arabic_coverage(&choice.path) * 100.0
+            );
+            if let Some(warning) = choice.warning {
+                println!("                  warning: {warning}");
+            }
+        }
+        Err(e) => {
+            println!("font            : MISSING  {e}");
+            problems.push("font missing".to_string());
+        }
     }
 
     match cfg.ocr.backend {
@@ -201,9 +256,12 @@ fn run_doctor(args: DoctorArgs) -> Result<()> {
                     let line = first.lines().next().unwrap_or("?").to_string();
                     println!("tesseract       : ok  {line}");
                 }
-                _ => println!(
-                    "tesseract       : MISSING (install it or use --ocr http|none)"
-                ),
+                _ => {
+                    println!(
+                        "tesseract       : MISSING (install it or use --ocr http|none)"
+                    );
+                    problems.push("tesseract missing".to_string());
+                }
             }
         }
         other => println!("ocr backend     : {other:?}"),
@@ -227,8 +285,13 @@ fn run_doctor(args: DoctorArgs) -> Result<()> {
     );
     if cfg.inpaint.mode == InpaintMode::Http && cfg.inpaint.http_endpoint.is_none() {
         println!("                  !! http endpoint missing");
+        problems.push("inpaint http endpoint missing".to_string());
     }
-    Ok(())
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        bail!("doctor found problems: {}", problems.join(", "))
+    }
 }
 
 fn build_config(args: &TranslateArgs) -> Result<Config> {
@@ -270,6 +333,21 @@ fn build_config(args: &TranslateArgs) -> Result<Config> {
     if let Some(path) = &args.glossary {
         cfg.translate.glossary = load_glossary(path)?;
     }
+    if args.no_context {
+        cfg.translate.contextual = false;
+    }
+    if args.no_cache {
+        cfg.translate.cache = false;
+    }
+    if let Some(path) = &args.cache_file {
+        cfg.translate.cache_path = Some(path.clone());
+    }
+    if args.no_colored_bubbles {
+        cfg.detect.colored = false;
+    }
+    if args.no_ocr_enhance {
+        cfg.ocr.enhance = false;
+    }
 
     cfg.validate()?;
     Ok(cfg)
@@ -296,7 +374,15 @@ fn load_glossary(path: &Path) -> Result<BTreeMap<String, String>> {
                 index + 1
             );
         }
-        out.insert(parts[0].trim().to_string(), parts[1].trim().to_string());
+        let (source, target) = (parts[0].trim(), parts[1].trim());
+        if source.is_empty() || target.is_empty() {
+            bail!(
+                "{}:{}: glossary source and target must both be non-empty",
+                path.display(),
+                index + 1
+            );
+        }
+        out.insert(source.to_string(), target.to_string());
     }
     Ok(out)
 }

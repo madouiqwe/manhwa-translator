@@ -32,7 +32,7 @@ pub mod types;
 pub mod jni_api;
 
 pub use config::Config;
-pub use pipeline::{PageOutput, Pipeline, RunOptions, RunStats};
+pub use pipeline::{ChapterReport, PageOutput, PageReport, Pipeline, RunOptions, RunStats};
 pub use types::{Lang, Rect};
 
 /// Version of the native library, for embedders that need to check what they

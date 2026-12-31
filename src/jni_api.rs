@@ -49,7 +49,7 @@ pub extern "system" fn Java_eu_kanade_tachiyomi_data_translate_PageTranslator_na
     font_scale: jfloat,
     api_key: JString,
 ) -> jbyteArray {
-    let result = (|| -> Result<Vec<u8>> {
+    let result = run_guarded(|| -> Result<Vec<u8>> {
         let encoded = env
             .convert_byte_array(&image)
             .map_err(|e| anyhow!("cannot read image bytes: {e}"))?;
@@ -89,18 +89,18 @@ pub extern "system" fn Java_eu_kanade_tachiyomi_data_translate_PageTranslator_na
             &api_key,
         )?;
         Ok(bytes)
-    })();
+    });
 
     match result {
         Ok(bytes) => match env.byte_array_from_slice(&bytes) {
             Ok(array) => array.into_raw(),
             Err(e) => {
-                let _ = env.throw_new("java/lang/RuntimeException", format!("cannot return image: {e}"));
+                throw_runtime(&mut env, format!("cannot return image: {e}"));
                 std::ptr::null_mut()
             }
         },
         Err(error) => {
-            let _ = env.throw_new("java/lang/RuntimeException", format!("{error:#}"));
+            throw_runtime(&mut env, format!("{error:#}"));
             std::ptr::null_mut()
         }
     }
@@ -119,7 +119,7 @@ pub extern "system" fn Java_eu_kanade_tachiyomi_data_translate_PageTranslator_na
     font_scale: jfloat,
     api_key: JString,
 ) -> jni::sys::jstring {
-    let result = (|| -> Result<(Vec<u8>, Vec<BubbleResult>)> {
+    let result = run_guarded(|| -> Result<(Vec<u8>, Vec<BubbleResult>, Vec<String>)> {
         let encoded = env
             .convert_byte_array(&image)
             .map_err(|e| anyhow!("cannot read image bytes: {e}"))?;
@@ -158,31 +158,44 @@ pub extern "system" fn Java_eu_kanade_tachiyomi_data_translate_PageTranslator_na
             font_scale,
             &api_key,
         )
-    })();
+    });
 
     match result {
-        Ok((png, bubbles)) => {
+        Ok((jpeg, bubbles, warnings)) => {
+            let encoded = STANDARD.encode(&jpeg);
             let payload = serde_json::json!({
-                "pngBase64": STANDARD.encode(&png),
+                // The bytes are JPEG; `pngBase64` is kept only for
+                // compatibility with already-shipped Kotlin readers.
+                "jpegBase64": encoded,
+                "pngBase64": encoded,
+                "warnings": warnings,
+                "report": {
+                    "bubbles": bubbles.len(),
+                    "translated": bubbles.iter().filter(|b| b.warning.is_none()).count(),
+                    "skipped": bubbles.iter().filter(|b| b.warning.is_some()).count(),
+                    "warnings": warnings.len(),
+                },
                 "bubbles": bubbles
                     .iter()
                     .map(|b| serde_json::json!({
                         "rect": [b.rect.x, b.rect.y, b.rect.w, b.rect.h],
                         "source": b.source,
                         "translation": b.translation,
+                        "overflow": b.overflow,
+                        "warning": b.warning,
                     }))
                     .collect::<Vec<_>>(),
             });
             match env.new_string(payload.to_string()) {
                 Ok(s) => s.into_raw(),
                 Err(e) => {
-                    let _ = env.throw_new("java/lang/RuntimeException", format!("cannot return result: {e}"));
+                    throw_runtime(&mut env, format!("cannot return result: {e}"));
                     std::ptr::null_mut()
                 }
             }
         }
         Err(error) => {
-            let _ = env.throw_new("java/lang/RuntimeException", format!("{error:#}"));
+            throw_runtime(&mut env, format!("{error:#}"));
             std::ptr::null_mut()
         }
     }
@@ -229,7 +242,7 @@ pub extern "system" fn Java_eu_kanade_tachiyomi_data_translate_PageTranslator_na
     target_lang: JString,
     font_path: JString,
 ) -> jbyteArray {
-    let result = (|| -> Result<Vec<u8>> {
+    let result = run_guarded(|| -> Result<Vec<u8>> {
         let encoded = env
             .convert_byte_array(&image)
             .map_err(|e| anyhow!("cannot read image bytes: {e}"))?;
@@ -246,9 +259,8 @@ pub extern "system" fn Java_eu_kanade_tachiyomi_data_translate_PageTranslator_na
             .map_err(|e| anyhow!("cannot read font path: {e}"))?
             .into();
 
-        let page: RgbaImage = image::load_from_memory(&encoded)
-            .context("cannot decode the page image")?
-            .to_rgba8();
+        let page: RgbaImage = crate::imageops::decode_rgba_limited(&encoded)
+            .context("cannot decode the page image")?;
         let items = parse_edited_bubbles(&bubbles_text)?;
 
         let mut cfg = Config::default();
@@ -261,18 +273,18 @@ pub extern "system" fn Java_eu_kanade_tachiyomi_data_translate_PageTranslator_na
         let output = pipeline.process_page_with_translations(&page, &items)?;
 
         encode_jpeg(&output.image)
-    })();
+    });
 
     match result {
         Ok(bytes) => match env.byte_array_from_slice(&bytes) {
             Ok(array) => array.into_raw(),
             Err(e) => {
-                let _ = env.throw_new("java/lang/RuntimeException", format!("cannot return image: {e}"));
+                throw_runtime(&mut env, format!("cannot return image: {e}"));
                 std::ptr::null_mut()
             }
         },
         Err(error) => {
-            let _ = env.throw_new("java/lang/RuntimeException", format!("{error:#}"));
+            throw_runtime(&mut env, format!("{error:#}"));
             std::ptr::null_mut()
         }
     }
@@ -280,13 +292,48 @@ pub extern "system" fn Java_eu_kanade_tachiyomi_data_translate_PageTranslator_na
 
 #[no_mangle]
 pub extern "system" fn Java_eu_kanade_tachiyomi_data_translate_PageTranslator_nativeVersion(
-    env: JNIEnv,
+    mut env: JNIEnv,
     _this: JObject,
 ) -> jni::sys::jstring {
-    match env.new_string(format!("manhwa-translator {}", env!("CARGO_PKG_VERSION"))) {
-        Ok(s) => s.into_raw(),
-        Err(_) => std::ptr::null_mut(),
+    match run_guarded(|| {
+        env.new_string(format!("manhwa-translator {}", env!("CARGO_PKG_VERSION")))
+            .map(|s| s.into_raw())
+            .map_err(|e| anyhow!("cannot return version: {e}"))
+    }) {
+        Ok(ptr) => ptr,
+        Err(error) => {
+            throw_runtime(&mut env, format!("{error:#}"));
+            std::ptr::null_mut()
+        }
     }
+}
+
+/// Run native work behind a panic boundary: a Rust panic must never unwind
+/// across the JNI boundary and abort the Android process; it becomes a
+/// Java `RuntimeException` instead.
+fn run_guarded<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+        Ok(result) => result,
+        Err(payload) => {
+            let message = if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "unknown native panic".to_string()
+            };
+            Err(anyhow!("native panic caught: {message}"))
+        }
+    }
+}
+
+fn throw_runtime(env: &mut JNIEnv, message: String) {
+    // A failed JNI call inside the guarded work may have left a pending
+    // exception; clear it so our RuntimeException is the one delivered.
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    let _ = env.throw_new("java/lang/RuntimeException", message);
 }
 
 fn translate_page_full(
@@ -298,10 +345,9 @@ fn translate_page_full(
     font: &str,
     font_scale: f32,
     api_key: &str,
-) -> Result<(Vec<u8>, Vec<BubbleResult>)> {
-    let page: RgbaImage = image::load_from_memory(encoded)
-        .context("cannot decode the page image")?
-        .to_rgba8();
+) -> Result<(Vec<u8>, Vec<BubbleResult>, Vec<String>)> {
+    let page: RgbaImage = crate::imageops::decode_rgba_limited(encoded)
+        .context("cannot decode the page image")?;
 
     let lines = parse_lines(lines_json)?;
 
@@ -328,7 +374,7 @@ fn translate_page_full(
     }
     cfg.render.font = Some(PathBuf::from(font));
     let scale = if font_scale.is_finite() && font_scale > 0.0 {
-        font_scale
+        font_scale.clamp(0.25, 4.0)
     } else {
         1.0
     };
@@ -340,7 +386,7 @@ fn translate_page_full(
     let pipeline = Pipeline::new(cfg)?;
     let output = pipeline.process_page_with_lines(&page, lines)?;
 
-    Ok((encode_jpeg(&output.image)?, output.bubbles))
+    Ok((encode_jpeg(&output.image)?, output.bubbles, output.warnings))
 }
 
 /// JPEG at high quality for the JNI round trip: encoding/decoding a full page
@@ -375,8 +421,8 @@ fn translate_page(
 fn apply_android_render_tuning(cfg: &mut Config, scale: f32) {
     cfg.render.min_font_size = (16.0 * scale).max(10.0);
     cfg.render.max_font_size = (72.0 * scale).max(24.0);
-    cfg.render.padding_ratio = 0.14;
-    cfg.render.line_spacing = 1.35;
+    cfg.render.padding_ratio = 0.16;
+    cfg.render.line_spacing = 1.18;
 }
 
 fn parse_lines(json: &str) -> Result<Vec<TextLine>> {
@@ -399,4 +445,19 @@ fn parse_lines(json: &str) -> Result<Vec<TextLine>> {
         .collect();
     lines.sort_by_key(|l| (l.rect.y / 8, l.rect.x));
     Ok(lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guarded_work_converts_panics_to_errors() {
+        let ok: Result<u32> = run_guarded(|| Ok(7));
+        assert_eq!(ok.unwrap(), 7);
+        let err = run_guarded(|| -> Result<u32> { panic!("boom") }).unwrap_err();
+        assert!(format!("{err:#}").contains("boom"), "{err:#}");
+        let err = run_guarded(|| -> Result<u32> { Err(anyhow!("plain failure")) }).unwrap_err();
+        assert!(format!("{err:#}").contains("plain failure"), "{err:#}");
+    }
 }

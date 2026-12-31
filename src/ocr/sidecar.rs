@@ -42,10 +42,15 @@ impl OcrEngine for SidecarOcr {
 
     fn recognize(&self, _page: &RgbaImage, source: Option<&Path>) -> Result<Vec<TextLine>> {
         let Some(path) = source else {
+            log::warn!("sidecar OCR: no source path, no OCR lines available");
             return Ok(Vec::new());
         };
         let candidate = sidecar_path(path);
         if !candidate.exists() {
+            log::warn!(
+                "sidecar OCR: {} not found; page will be left untranslated",
+                candidate.display()
+            );
             return Ok(Vec::new());
         }
         let raw = std::fs::read_to_string(&candidate)

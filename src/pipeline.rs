@@ -1,13 +1,15 @@
 //! Pipeline orchestration and file/archive I/O.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use anyhow::{bail, Context, Result};
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use rayon::prelude::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::detect::{self, Bubble, Detection};
@@ -15,6 +17,7 @@ use crate::imageops;
 use crate::inpaint::{self, Inpainter};
 use crate::ocr::{self, OcrEngine};
 use crate::render::TextRenderer;
+use crate::translate::cache::{default_cache_path, translation_cache_key, TranslationCache};
 use crate::translate::{self, TranslateJob, Translator};
 use crate::types::{Lang, Rect, TextLine};
 
@@ -28,6 +31,15 @@ pub struct RunOptions {
     pub jobs: usize,
     /// Keep files that already exist in the output folder.
     pub skip_existing: bool,
+    /// Resume an interrupted chapter: pages already finished (recorded in
+    /// an atomically-written progress manifest) are not processed again.
+    pub resume: bool,
+    /// Preview mode: process only this page (1-based, in reading order)
+    /// of the chapter/folder/archive and write it as a single image.
+    /// The final archive/folder output, progress manifests and
+    /// checkpoints are never written, so a preview cannot disturb a
+    /// real run — check the look on one page before committing a chapter.
+    pub preview_page: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -35,10 +47,51 @@ pub struct RunStats {
     pub pages: usize,
     pub bubbles: usize,
     pub translated_bubbles: usize,
+    /// Bubbles left untranslated (overflow, empty/invalid translation, …).
+    pub skipped_bubbles: usize,
     pub skipped_lines: usize,
+    /// Pages reused from a previous interrupted run instead of reprocessed.
+    pub resumed_pages: usize,
     pub bytes_written: u64,
-    #[serde(skip)]
     pub errors: Vec<String>,
+    /// Non-fatal problems the user must see: bubbles OCR missed, invalid
+    /// or empty translations kept untranslated, sanitised archive names…
+    /// Previously these were silently swallowed and the page just came
+    /// back partly in the source language with a success exit code.
+    pub warnings: Vec<String>,
+    /// Per-page breakdown behind the totals (the chapter report).
+    pub page_reports: Vec<PageReport>,
+}
+
+/// One page of the chapter report: what was translated, what was skipped,
+/// and every warning with its page (bubble warnings carry coordinates).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PageReport {
+    pub page: String,
+    pub bubbles: usize,
+    pub translated: usize,
+    pub skipped: usize,
+    pub skipped_lines: usize,
+    /// Reused from an interrupted run's progress manifest.
+    #[serde(default)]
+    pub resumed: bool,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// Serializable end-of-chapter summary.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChapterReport {
+    pub pages: usize,
+    pub bubbles: usize,
+    pub translated_bubbles: usize,
+    pub skipped_bubbles: usize,
+    pub skipped_lines: usize,
+    pub resumed_pages: usize,
+    pub bytes_written: u64,
+    pub warnings: Vec<String>,
+    pub errors: Vec<String>,
+    pub page_reports: Vec<PageReport>,
 }
 
 impl RunStats {
@@ -46,9 +99,58 @@ impl RunStats {
         self.pages += other.pages;
         self.bubbles += other.bubbles;
         self.translated_bubbles += other.translated_bubbles;
+        self.skipped_bubbles += other.skipped_bubbles;
         self.skipped_lines += other.skipped_lines;
+        self.resumed_pages += other.resumed_pages;
         self.bytes_written += other.bytes_written;
         self.errors.extend(other.errors);
+        self.warnings.extend(other.warnings);
+        self.page_reports.extend(other.page_reports);
+    }
+
+    pub fn chapter_report(&self) -> ChapterReport {
+        ChapterReport {
+            pages: self.pages,
+            bubbles: self.bubbles,
+            translated_bubbles: self.translated_bubbles,
+            skipped_bubbles: self.skipped_bubbles,
+            skipped_lines: self.skipped_lines,
+            resumed_pages: self.resumed_pages,
+            bytes_written: self.bytes_written,
+            warnings: self.warnings.clone(),
+            errors: self.errors.clone(),
+            page_reports: self.page_reports.clone(),
+        }
+    }
+
+    /// Human-readable chapter summary, one line per page plus warnings
+    /// pinned to their page.
+    pub fn summary_lines(&self) -> Vec<String> {
+        let mut lines = vec![format!(
+            "chapter: pages={} bubbles={} translated={} skipped_bubbles={} skipped_lines={} resumed={} warnings={} errors={}",
+            self.pages,
+            self.bubbles,
+            self.translated_bubbles,
+            self.skipped_bubbles,
+            self.skipped_lines,
+            self.resumed_pages,
+            self.warnings.len(),
+            self.errors.len()
+        )];
+        for report in &self.page_reports {
+            lines.push(format!(
+                "  {}: bubbles={} translated={} skipped={}{}",
+                report.page,
+                report.bubbles,
+                report.translated,
+                report.skipped,
+                if report.resumed { " (resumed)" } else { "" }
+            ));
+            for warning in &report.warnings {
+                lines.push(format!("    warning [{}]: {warning}", report.page));
+            }
+        }
+        lines
     }
 }
 
@@ -60,6 +162,11 @@ pub struct BubbleResult {
     pub translation: String,
     pub font_size: f32,
     pub overflow: bool,
+    /// Set when the translation was not drawn (e.g. it overflowed the
+    /// bubble even at the smallest readable size); the original
+    /// lettering is left in place in that case.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 /// A bubble with a caller-supplied translation (in-reader editor re-render).
@@ -75,6 +182,7 @@ pub struct PageOutput {
     pub detection: Detection,
     pub bubbles: Vec<BubbleResult>,
     pub skipped_lines: usize,
+    pub warnings: Vec<String>,
 }
 
 pub struct Pipeline {
@@ -83,6 +191,9 @@ pub struct Pipeline {
     translator: Box<dyn Translator>,
     inpainter: Box<dyn Inpainter>,
     renderer: TextRenderer,
+    /// Shared across pages (and worker threads) so repeated lines in a
+    /// chapter are translated once.
+    cache: Mutex<TranslationCache>,
 }
 
 /// Comics are mostly lettered in capitals over several short lines, which
@@ -314,25 +425,6 @@ fn region_dominant_color(page: &RgbaImage, rect: Rect) -> [u8; 4] {
     ]
 }
 
-/// Fill [rect] but leave pixels inside [exclude] untouched.
-fn fill_rect_solid_excluding(
-    page: &mut RgbaImage,
-    rect: Rect,
-    color: [u8; 4],
-    exclude: &[Rect],
-) {
-    let (w, h) = (page.width(), page.height());
-    let r = rect.clamp(w, h);
-    for y in r.y..r.bottom() {
-        for x in r.x..r.right() {
-            if exclude.iter().any(|e| e.contains(x, y)) {
-                continue;
-            }
-            page.put_pixel(x, y, image::Rgba(color));
-        }
-    }
-}
-
 fn page_context(items: &[String]) -> Option<String> {
     if items.len() < 2 {
         return None;
@@ -342,6 +434,16 @@ fn page_context(items: &[String]) -> Option<String> {
         context.push_str(&format!("{}. {}\n", index + 1, item.replace('\n', " ")));
     }
     Some(context)
+}
+
+/// One-line, length-capped error summary for warnings.
+fn brief_error(error: &anyhow::Error) -> String {
+    let text = format!("{error:#}").replace('\n', " ");
+    if text.chars().count() > 200 {
+        format!("{}…", text.chars().take(200).collect::<String>())
+    } else {
+        text
+    }
 }
 
 fn rect_gap(a: Rect, b: Rect) -> (i64, i64) {
@@ -452,13 +554,19 @@ impl Pipeline {
         let ocr = ocr::build(&cfg.ocr, cfg.source_lang)?;
         let translator = translate::build(&cfg.translate)?;
         let inpainter = inpaint::build(&cfg.inpaint)?;
-        let renderer = TextRenderer::new(&cfg.render)?;
+        let renderer = TextRenderer::new_for_lang(&cfg.render, cfg.target_lang)?;
+        let cache = TranslationCache::new(
+            cfg.translate.cache,
+            default_cache_path(cfg.translate.cache_path.as_deref()),
+            cfg.translate.cache_max_entries,
+        );
         Ok(Self {
             cfg,
             ocr,
             translator,
             inpainter,
             renderer,
+            cache: Mutex::new(cache),
         })
     }
 
@@ -479,10 +587,33 @@ impl Pipeline {
         img: &RgbaImage,
         lines: Vec<TextLine>,
     ) -> Result<PageOutput> {
+        let mut warnings: Vec<String> = Vec::new();
+        let mut skipped_lines = 0usize;
+        if lines.is_empty() {
+            warnings.push(
+                "OCR returned no text lines; page left untranslated".to_string(),
+            );
+        }
         // Tiled OCR and inflated boxes can return the same line twice.
-        let lines: Vec<TextLine> = dedupe_lines(lines)
+        let raw_count = lines.len();
+        let deduped = dedupe_lines(lines);
+        if deduped.len() < raw_count {
+            skipped_lines += raw_count - deduped.len();
+        }
+        let lines: Vec<TextLine> = deduped
             .into_iter()
-            .filter(|line| !is_ocr_noise(&line.text))
+            .filter(|line| {
+                if is_ocr_noise(&line.text) {
+                    skipped_lines += 1;
+                    warnings.push(format!(
+                        "dropped OCR noise line at {},{}: {:?}",
+                        line.rect.x, line.rect.y, line.text
+                    ));
+                    false
+                } else {
+                    true
+                }
+            })
             .collect();
         let mut detection = detect::detect(img, &self.cfg.detect);
 
@@ -563,6 +694,16 @@ impl Pipeline {
             }
         }
 
+        for index in 0..synthetic_from {
+            if groups.get(index).map(|g| g.is_empty()).unwrap_or(true) {
+                let b = detection.bubbles[index];
+                warnings.push(format!(
+                    "bubble {} at {},{} ({}x{}) has no OCR text; left untranslated",
+                    b.id, b.rect.x, b.rect.y, b.rect.w, b.rect.h
+                ));
+            }
+        }
+
         let mut sources: Vec<String> = Vec::new();
         let mut targets: Vec<usize> = Vec::new();
         for (index, mut group) in groups.into_iter().enumerate() {
@@ -576,6 +717,13 @@ impl Pipeline {
                 || is_watermark(&text)
                 || !text.chars().any(|c| c.is_alphabetic())
             {
+                if !text.trim().is_empty() {
+                    skipped_lines += group.len();
+                    warnings.push(format!(
+                        "bubble {} left untranslated (watermark or symbol-only): {:?}",
+                        detection.bubbles[index].id, text
+                    ));
+                }
                 continue;
             }
             sources.push(text);
@@ -584,23 +732,35 @@ impl Pipeline {
 
         let for_translation: Vec<String> =
             sources.iter().map(|s| to_sentence_case(s)).collect();
-        let mut translations = self.translate_all(&for_translation)?;
+        let mut translations = self.translate_all(&for_translation, &mut warnings)?;
         for text in translations.iter_mut() {
             *text = translate::apply_glossary(text, &self.cfg.translate.glossary);
         }
 
-        // Drop duplicate or invalid targets that would draw garbage into the
-        // bubble (can happen with overlapping OCR detections or echoed noise).
-        let mut keep: Vec<bool> = translations
+        // Invalid translations are kept as reports with a warning and
+        // their bubble is neither cleaned nor drawn over, instead of
+        // being dropped silently (the page looked "done" with source
+        // text still in it). Duplicates from overlapping detections are
+        // dropped, also with a warning.
+        let mut slot_warnings: Vec<Option<String>> = translations
             .iter()
-            .map(|translation| translation_looks_valid(translation, self.cfg.target_lang))
+            .map(|translation| {
+                if translation_looks_valid(translation, self.cfg.target_lang) {
+                    None
+                } else {
+                    Some(format!(
+                        "invalid or empty translation {translation:?}; original lettering kept"
+                    ))
+                }
+            })
             .collect();
+        let mut keep: Vec<bool> = vec![true; targets.len()];
         for i in 0..targets.len() {
-            if !keep[i] {
+            if slot_warnings[i].is_some() {
                 continue;
             }
             for j in (i + 1)..targets.len() {
-                if !keep[j] {
+                if !keep[j] || slot_warnings[j].is_some() {
                     continue;
                 }
                 let ri = detection.bubbles[targets[i]].rect;
@@ -614,21 +774,28 @@ impl Pipeline {
                 let same_text = !ti.is_empty() && ti == tj;
                 if same_text && rects_close {
                     keep[j] = false;
+                    warnings.push(format!(
+                        "duplicate translation for bubble {} dropped (same text as bubble {})",
+                        detection.bubbles[targets[j]].id,
+                        detection.bubbles[targets[i]].id
+                    ));
                 }
             }
         }
         let mut ds = Vec::new();
         let mut dt = Vec::new();
         let mut dr = Vec::new();
+        let mut dw = Vec::new();
         for (idx, k) in keep.into_iter().enumerate() {
             if k {
                 ds.push(sources[idx].clone());
                 dt.push(targets[idx]);
                 dr.push(translations[idx].clone());
+                dw.push(slot_warnings[idx].take());
             }
         }
 
-        self.finish_page(img, detection, ds, dt, dr, synthetic_from, 0)
+        self.finish_page(img, detection, ds, dt, dr, dw, synthetic_from, skipped_lines, warnings)
     }
 
     /// Re-renders a page with caller-supplied translations matched to detected
@@ -642,10 +809,15 @@ impl Pipeline {
         let mut sources: Vec<String> = Vec::new();
         let mut targets: Vec<usize> = Vec::new();
         let mut translations: Vec<String> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
+        let mut used = vec![false; items.len()];
         for (bubble_index, bubble) in detection.bubbles.iter().enumerate() {
             let (cx, cy) = bubble.rect.center();
             let mut best: Option<(usize, f32)> = None;
             for (i, item) in items.iter().enumerate() {
+                if used[i] {
+                    continue;
+                }
                 let ratio = item.rect.overlap_ratio(&bubble.rect);
                 let score = if item.rect.contains(cx, cy) {
                     ratio.max(0.6)
@@ -656,14 +828,40 @@ impl Pipeline {
                     best = Some((i, score));
                 }
             }
-            if let Some((i, _)) = best {
-                sources.push(items[i].source.clone());
-                targets.push(bubble_index);
-                translations.push(items[i].translation.clone());
+            match best {
+                Some((i, _)) => {
+                    used[i] = true;
+                    sources.push(items[i].source.clone());
+                    targets.push(bubble_index);
+                    translations.push(items[i].translation.clone());
+                }
+                None => warnings.push(format!(
+                    "bubble {} at {},{} has no supplied translation; left as-is",
+                    bubble.id, bubble.rect.x, bubble.rect.y
+                )),
+            }
+        }
+        for (i, item) in items.iter().enumerate() {
+            if !used[i] {
+                warnings.push(format!(
+                    "supplied translation {} at {},{} matched no detected bubble; not drawn",
+                    i, item.rect.x, item.rect.y
+                ));
             }
         }
         let real_count = detection.bubbles.len();
-        self.finish_page(img, detection, sources, targets, translations, real_count, 0)
+        let slot_warnings = vec![None; translations.len()];
+        self.finish_page(
+            img,
+            detection,
+            sources,
+            targets,
+            translations,
+            slot_warnings,
+            real_count,
+            0,
+            warnings,
+        )
     }
 
     fn finish_page(
@@ -673,9 +871,14 @@ impl Pipeline {
         sources: Vec<String>,
         targets: Vec<usize>,
         translations: Vec<String>,
+        slot_warnings: Vec<Option<String>>,
         synthetic_from: usize,
         skipped_lines: usize,
+        mut warnings: Vec<String>,
     ) -> Result<PageOutput> {
+        if let Some(warning) = self.renderer.font_warning() {
+            warnings.insert(0, warning.to_string());
+        }
         let rtl = self.cfg.target_lang.is_rtl();
         let mut out = img.clone();
         let mut reports = Vec::with_capacity(targets.len());
@@ -698,18 +901,53 @@ impl Pipeline {
                 })
                 .collect();
 
+            // Lay out first: a translation that still overflows at the
+            // smallest readable size is skipped entirely — its bubble is
+            // neither cleaned nor drawn over, so the original lettering
+            // survives and the report carries a warning instead of the
+            // page showing clipped text.
+            struct Prepared {
+                slot: usize,
+                layout: crate::render::TextLayout,
+            }
+            let mut prepared: Vec<Prepared> = Vec::new();
+            for (slot, bubble_index) in targets.iter().enumerate() {
+                let bubble = detection.bubbles[*bubble_index];
+                if translations[slot].trim().is_empty() || slot_warnings[slot].is_some() {
+                    continue;
+                }
+                let layout = self.renderer.layout(&translations[slot], bubble.rect, rtl);
+                if layout.overflow {
+                    log::warn!(
+                        "bubble {}: translation overflows {}x{} even at {:.1}px; \
+                         keeping original lettering",
+                        bubble.id,
+                        bubble.rect.w,
+                        bubble.rect.h,
+                        layout.size
+                    );
+                }
+                prepared.push(Prepared { slot, layout });
+            }
+            let drawable = |slot: usize| {
+                slot_warnings[slot].is_none()
+                    && prepared
+                        .iter()
+                        .any(|p| p.slot == slot && !p.layout.overflow)
+            };
+
             if !self.cfg.inpaint.mode.eq(&crate::config::InpaintMode::None) {
                 // Synthetic bubbles (from unassigned lines) have no detection
                 // mask; fill them flat with their border colour instead.
                 // Other bubbles' rects are excluded so the fill cannot erase
                 // already cleaned or drawn content there.
                 for (slot, bubble_index) in targets.iter().enumerate() {
-                    if *bubble_index >= synthetic_from && !translations[slot].trim().is_empty() {
+                    if *bubble_index >= synthetic_from && drawable(slot) {
                         let exclude: Vec<Rect> = detection.bubbles.iter().enumerate()
                             .filter(|(i, _)| *i != *bubble_index)
                             .map(|(_, b)| b.rect)
                             .collect();
-                        fill_rect_solid_excluding(
+                        inpaint::fill_synthetic(
                             &mut out,
                             detection.bubbles[*bubble_index].rect,
                             bg_colors[slot],
@@ -718,70 +956,28 @@ impl Pipeline {
                     }
                 }
 
-                // Bubbles whose translation came back empty keep their original
+                // Bubbles whose translation came back empty — or that
+                // overflow and will be skipped — keep their original
                 // lettering rather than being cleaned to a blank bubble.
                 let affected: Vec<Bubble> = targets
                     .iter()
                     .enumerate()
-                    .filter(|(slot, i)| **i < synthetic_from && !translations[*slot].trim().is_empty())
+                    .filter(|(slot, i)| **i < synthetic_from && drawable(*slot))
                     .map(|(_, i)| detection.bubbles[*i])
                     .collect();
                 self.inpainter.inpaint(&mut out, &detection, &affected)?;
             }
 
-            // Pass 1: lay out every translation and compute its draw area.
-            struct Prepared {
-                slot: usize,
-                layout: crate::render::TextLayout,
-                draw_area: Rect,
-            }
-            let mut prepared: Vec<Prepared> = Vec::new();
-            for (slot, bubble_index) in targets.iter().enumerate() {
-                let bubble = detection.bubbles[*bubble_index];
-                let translation = translations[slot].clone();
-                if translation.trim().is_empty() {
+            // Draw every translation that fits; overflow bubbles were
+            // already reported above and keep their original lettering.
+            for p in &prepared {
+                if p.layout.overflow {
                     continue;
                 }
-                let layout = self.renderer.layout(&translation, bubble.rect, rtl);
-                let mut draw_area = bubble.rect;
-                if layout.overflow {
-                    // Grow a clean patch so oversized text stays readable
-                    // instead of spilling onto the artwork.
-                    let grown_w = ((layout.width * 1.15).ceil() as u32).max(bubble.rect.w);
-                    let grown_h = ((layout.height * 1.3).ceil() as u32).max(bubble.rect.h);
-                    let center_x = bubble.rect.x + bubble.rect.w / 2;
-                    let center_y = bubble.rect.y + bubble.rect.h / 2;
-                    draw_area = Rect::new(
-                        center_x.saturating_sub(grown_w / 2),
-                        center_y.saturating_sub(grown_h / 2),
-                        grown_w,
-                        grown_h,
-                    );
-                }
-                prepared.push(Prepared { slot, layout, draw_area });
-            }
-
-            // Pass 2: grown background fills. They run before any text is
-            // drawn and are clipped so they cannot overwrite another
-            // bubble's area (an earlier fill used to erase other bubbles'
-            // already drawn text).
-            for p in &prepared {
-                if !p.layout.overflow {
-                    continue;
-                }
-                let exclude: Vec<Rect> = prepared
-                    .iter()
-                    .filter(|q| q.slot != p.slot)
-                    .map(|q| q.draw_area)
-                    .collect();
-                fill_rect_solid_excluding(&mut out, p.draw_area, bg_colors[p.slot], &exclude);
-            }
-
-            // Pass 3: draw every translation.
-            for p in &prepared {
+                let bubble = detection.bubbles[targets[p.slot]];
                 self.renderer.draw_with_color(
                     &mut out,
-                    p.draw_area,
+                    bubble.rect,
                     &p.layout,
                     rtl,
                     text_color_for(bg_colors[p.slot]),
@@ -791,7 +987,16 @@ impl Pipeline {
             for (slot, bubble_index) in targets.iter().enumerate() {
                 let bubble = detection.bubbles[*bubble_index];
                 let translation = translations[slot].clone();
-                if translation.trim().is_empty() {
+                if translation.trim().is_empty() || slot_warnings[slot].is_some() {
+                    let warning = slot_warnings[slot].clone().or_else(|| {
+                        Some(
+                            "translation came back empty; original lettering kept"
+                                .to_string(),
+                        )
+                    });
+                    if let Some(w) = &warning {
+                        warnings.push(format!("bubble {}: {w}", bubble.id));
+                    }
                     reports.push(BubbleResult {
                         id: bubble.id,
                         rect: bubble.rect,
@@ -799,6 +1004,7 @@ impl Pipeline {
                         translation,
                         font_size: 0.0,
                         overflow: false,
+                        warning,
                     });
                     continue;
                 }
@@ -813,6 +1019,15 @@ impl Pipeline {
                     translation,
                     font_size: p.layout.size,
                     overflow: p.layout.overflow,
+                    warning: p.layout.overflow.then(|| {
+                        let w = format!(
+                            "translation does not fit {}x{} bubble even at {:.1}px; \
+                             original lettering kept",
+                            bubble.rect.w, bubble.rect.h, p.layout.size
+                        );
+                        warnings.push(format!("bubble {}: {w}", bubble.id));
+                        w
+                    }),
                 });
             }
         }
@@ -822,42 +1037,194 @@ impl Pipeline {
             detection,
             bubbles: reports,
             skipped_lines,
+            warnings,
         })
     }
 
-    fn translate_all(&self, items: &[String]) -> Result<Vec<String>> {
+    /// Translate a page's bubbles.
+    ///
+    /// * Identical lines are deduplicated and served from the local cache
+    ///   (same text + languages + style + glossary) instead of being sent
+    ///   to the provider again.
+    /// * Backends that support context get the page's whole dialogue in
+    ///   reading order, so pronouns, speaker switches and names stay
+    ///   consistent; if a contextual request fails (or returns the wrong
+    ///   segment count) its segments are retried individually without
+    ///   context and a warning is recorded, instead of failing the page.
+    fn translate_all(&self, items: &[String], warnings: &mut Vec<String>) -> Result<Vec<String>> {
         if items.is_empty() {
             return Ok(Vec::new());
         }
-        // Prompt-driven backends get the whole page's dialogue as context so
-        // pronouns, speaker switches and continuity survive per-chunk requests.
-        let context = page_context(items);
-        let mut out = Vec::with_capacity(items.len());
-        for chunk in items.chunks(self.cfg.translate.batch_size.max(1)) {
-            let job = TranslateJob {
-                source: self.cfg.source_lang,
-                target: self.cfg.target_lang,
-                items: chunk.to_vec(),
-                context: context.clone(),
+        let identity = self.cache_identity();
+        let keys: Vec<String> = items
+            .iter()
+            .map(|item| {
+                translation_cache_key(
+                    &identity,
+                    self.cfg.source_lang,
+                    self.cfg.target_lang,
+                    self.cfg.translate.style_prompt.as_deref(),
+                    &self.cfg.translate.glossary,
+                    item,
+                )
+            })
+            .collect();
+
+        // Deduplicate identical lines on the page, then consult the cache.
+        let mut unique_of: HashMap<&str, usize> = HashMap::new();
+        let mut unique: Vec<usize> = Vec::new(); // item indices, first occurrence
+        for (index, key) in keys.iter().enumerate() {
+            if !unique_of.contains_key(key.as_str()) {
+                unique_of.insert(key.as_str(), unique.len());
+                unique.push(index);
+            }
+        }
+        let mut resolved: Vec<Option<String>> = vec![None; unique.len()];
+        let use_cache = self.cfg.translate.cache && self.translator.name() != "none";
+        if use_cache {
+            if let Ok(mut cache) = self.cache.lock() {
+                for (slot, &index) in unique.iter().enumerate() {
+                    resolved[slot] = cache.get(&keys[index], warnings);
+                }
+            }
+        }
+        let misses: Vec<usize> = (0..unique.len())
+            .filter(|&slot| resolved[slot].is_none())
+            .collect();
+
+        if !misses.is_empty() {
+            // Context is the page's full dialogue (cached lines included),
+            // even though only the misses are requested.
+            let contextual = self.cfg.translate.contextual
+                && self.translator.supports_context()
+                && items.len() > 1;
+            let context = if contextual {
+                page_context(items)
+            } else {
+                None
             };
-            let mut part = self
-                .translator
-                .translate(&job)
-                .with_context(|| format!("translation failed via {}", self.translator.name()))?;
-            if part.len() != chunk.len() {
+            let batch = self.cfg.translate.batch_size.max(1);
+            let mut fresh: Vec<(String, String)> = Vec::new();
+            for chunk in misses.chunks(batch) {
+                let texts: Vec<String> =
+                    chunk.iter().map(|&slot| items[unique[slot]].clone()).collect();
+                let part = self.translate_chunk(&texts, context.clone(), warnings)?;
+                for (&slot, translation) in chunk.iter().zip(part) {
+                    fresh.push((keys[unique[slot]].clone(), translation.clone()));
+                    resolved[slot] = Some(translation);
+                }
+            }
+            if use_cache {
+                if let Ok(mut cache) = self.cache.lock() {
+                    cache.put_many(fresh, warnings);
+                }
+            }
+        }
+
+        Ok(keys
+            .iter()
+            .map(|key| {
+                resolved[unique_of[key.as_str()]]
+                    .clone()
+                    .expect("every unique line was resolved")
+            })
+            .collect())
+    }
+
+    /// One provider request, with the contextual fallback: a failed
+    /// contextual request is retried segment by segment without context.
+    fn translate_chunk(
+        &self,
+        texts: &[String],
+        context: Option<String>,
+        warnings: &mut Vec<String>,
+    ) -> Result<Vec<String>> {
+        let job = TranslateJob {
+            source: self.cfg.source_lang,
+            target: self.cfg.target_lang,
+            items: texts.to_vec(),
+            context: context.clone(),
+        };
+        let attempt = self.translator.translate(&job).and_then(|part| {
+            if part.len() == texts.len() {
+                Ok(part)
+            } else {
                 bail!(
                     "translator returned {} segments for {} inputs",
                     part.len(),
-                    chunk.len()
-                );
+                    texts.len()
+                )
             }
-            out.append(&mut part);
+        });
+        match attempt {
+            Ok(part) => Ok(part),
+            Err(error) if context.is_some() => {
+                warnings.push(format!(
+                    "contextual translation via {} failed ({});                      retrying {} segment(s) individually without context",
+                    self.translator.name(),
+                    brief_error(&error),
+                    texts.len()
+                ));
+                let mut out = Vec::with_capacity(texts.len());
+                for text in texts {
+                    let single = TranslateJob {
+                        source: self.cfg.source_lang,
+                        target: self.cfg.target_lang,
+                        items: vec![text.clone()],
+                        context: None,
+                    };
+                    let mut part = self.translator.translate(&single).with_context(|| {
+                        format!(
+                            "translation failed via {} (also without context)",
+                            self.translator.name()
+                        )
+                    })?;
+                    if part.len() != 1 {
+                        bail!(
+                            "translator returned {} segments for 1 input",
+                            part.len()
+                        );
+                    }
+                    out.append(&mut part);
+                }
+                Ok(out)
+            }
+            Err(error) => Err(error).with_context(|| {
+                format!("translation failed via {}", self.translator.name())
+            }),
         }
-        Ok(out)
+    }
+
+    /// Everything besides text/languages/style/glossary that can change a
+    /// translation, folded into the cache key (hashed, never stored raw —
+    /// a Libre endpoint may embed credentials).
+    fn cache_identity(&self) -> String {
+        use crate::config::TranslateBackend;
+        let cfg = &self.cfg.translate;
+        match cfg.backend {
+            TranslateBackend::Openai => format!(
+                "openai:model={}:temperature={}",
+                std::env::var("OPENAI_MODEL").unwrap_or_else(|_| cfg.openai_model.clone()),
+                cfg.temperature
+            ),
+            TranslateBackend::Deepl => format!("deepl:pro={}", cfg.deepl_pro),
+            TranslateBackend::Libre => format!(
+                "libre:endpoint={}",
+                std::env::var("LIBRE_ENDPOINT")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .or_else(|| cfg.libre_endpoint.clone())
+                    .unwrap_or_else(|| "http://localhost:5000".to_string())
+            ),
+            _ => self.translator.name().to_string(),
+        }
     }
 
     /// Dispatch on input type: image, folder of pages, or a `.cbz`/`.zip`.
     pub fn run(&self, input: &Path, out: &Path, opts: &RunOptions) -> Result<RunStats> {
+        if opts.preview_page.is_some() {
+            return self.run_preview(input, out, opts);
+        }
         if input.is_dir() {
             self.run_dir(input, out, opts)
         } else if is_archive(input) {
@@ -875,28 +1242,137 @@ impl Pipeline {
         }
     }
 
+
+    /// Preview one page of a chapter without writing the final output.
+    ///
+    /// `out` names the preview image: an image path is used as-is, a
+    /// folder (or extensionless path) gets `<page>-preview.png` inside
+    /// it, and an archive path (`*.cbz`) becomes `<stem>-preview.png`
+    /// beside it — the archive itself is never created or touched, and
+    /// no progress/checkpoint state is read or written.
+    fn run_preview(&self, input: &Path, out: &Path, opts: &RunOptions) -> Result<RunStats> {
+        let wanted = opts.preview_page.unwrap_or(1);
+        if wanted == 0 {
+            bail!("preview page numbers start at 1");
+        }
+        // Resolve the wanted page to (name, bytes, source path for OCR
+        // sidecars) without processing anything else.
+        let (name, bytes, source): (String, Vec<u8>, Option<PathBuf>) = if input.is_dir() {
+            let files = collect_images(input)?;
+            let file = files.get(wanted - 1).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "preview page {wanted} requested but {} has {} page(s)",
+                    input.display(),
+                    files.len()
+                )
+            })?;
+            let name = file
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let bytes = fs::read(file)
+                .with_context(|| format!("cannot read {}", file.display()))?;
+            (name, bytes, Some(file.clone()))
+        } else if is_archive(input) {
+            let file = fs::File::open(input)
+                .with_context(|| format!("cannot open {}", input.display()))?;
+            let mut archive = zip::ZipArchive::new(std::io::BufReader::new(file))
+                .with_context(|| format!("cannot read archive {}", input.display()))?;
+            // Image entries in archive order, matching a full run.
+            let mut image_indices: Vec<usize> = Vec::new();
+            for index in 0..archive.len() {
+                if let Ok(entry) = archive.by_index(index) {
+                    if !entry.is_dir() && is_image_name(entry.name()) {
+                        image_indices.push(index);
+                    }
+                }
+            }
+            let index = *image_indices.get(wanted - 1).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "preview page {wanted} requested but {} has {} page(s)",
+                    input.display(),
+                    image_indices.len()
+                )
+            })?;
+            let mut entry = archive.by_index(index)?;
+            if entry.size() > imageops::MAX_ENCODED_IMAGE_BYTES as u64 {
+                bail!("archive entry {} is over the encoded-image limit", entry.name());
+            }
+            let name = entry.name().to_string();
+            let mut data = Vec::new();
+            entry
+                .by_ref()
+                .take(imageops::MAX_ENCODED_IMAGE_BYTES as u64 + 1)
+                .read_to_end(&mut data)?;
+            (name.clone(), data, Some(PathBuf::from(name)))
+        } else if input.is_file() {
+            if wanted != 1 {
+                bail!("preview page {wanted} requested but {} is a single page", input.display());
+            }
+            let name = input
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let bytes = fs::read(input)
+                .with_context(|| format!("cannot read {}", input.display()))?;
+            (name, bytes, Some(input.to_path_buf()))
+        } else {
+            bail!("input does not exist: {}", input.display());
+        };
+
+        let img = imageops::decode_rgba_limited(&bytes)
+            .with_context(|| format!("cannot decode preview page {name}"))?;
+        let page = self.process_page(&img, source.as_deref())?;
+        let mut stats = stats_from_page_named(&page, &name);
+        stats.warnings.insert(
+            0,
+            format!("preview of page {wanted} ({name}); chapter output not written"),
+        );
+        if opts.dry_run {
+            for b in &page.bubbles {
+                println!("#{} [{}x{}] {} => {}", b.id, b.rect.w, b.rect.h, b.source, b.translation);
+            }
+            return Ok(stats);
+        }
+        let target = preview_target(out, &name);
+        ensure_distinct_paths(input, &target)?;
+        stats.bytes_written = save_image(&page.image, &target)?;
+        if opts.debug {
+            write_debug(&page, &target)?;
+        }
+        Ok(stats)
+    }
+
     fn process_file(&self, input: &Path, output: &Path, opts: &RunOptions) -> Result<RunStats> {
-        if opts.skip_existing && output.exists() {
-            return Ok(RunStats::default());
+        if (opts.skip_existing || opts.resume) && !opts.dry_run && output.exists() {
+            let name = input
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            return Ok(stats_from_report(PageReport {
+                page: name,
+                resumed: true,
+                ..Default::default()
+            }));
         }
         let bytes = fs::read(input)
             .with_context(|| format!("cannot read {}", input.display()))?;
-        let img = image::load_from_memory(&bytes)
-            .with_context(|| format!("cannot decode {}", input.display()))?
-            .to_rgba8();
+        let img = imageops::decode_rgba_limited(&bytes)
+            .with_context(|| format!("cannot decode {}", input.display()))?;
 
         let page = self.process_page(&img, Some(input))?;
-        let mut stats = RunStats {
-            pages: 1,
-            bubbles: page.detection.bubbles.len(),
-            translated_bubbles: page.bubbles.len(),
-            skipped_lines: page.skipped_lines,
-            ..Default::default()
-        };
+        let page_name = input
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut stats = stats_from_page_named(&page, &page_name);
 
         if opts.dry_run {
             for b in &page.bubbles {
                 println!("#{} [{}x{}] {} => {}", b.id, b.rect.w, b.rect.h, b.source, b.translation);
+            }
+            for warning in &page.warnings {
+                println!("  warning: {warning}");
             }
             return Ok(stats);
         }
@@ -915,9 +1391,53 @@ impl Pipeline {
         }
         fs::create_dir_all(out)?;
 
+        // Progress manifest: rewritten atomically after each finished page,
+        // so killing the run mid-chapter loses at most the page in flight.
+        let manifest_path = out.join(".manhwa-progress.json");
+        let progress: Mutex<DirProgress> = Mutex::new(
+            fs::read_to_string(&manifest_path)
+                .ok()
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default(),
+        );
+        let save_progress = |progress: &DirProgress| {
+            if let Ok(text) = serde_json::to_string(progress) {
+                let _ = write_atomic(&manifest_path, text.as_bytes());
+            }
+        };
+
         let do_one = |file: &PathBuf| -> Result<RunStats> {
             let name = file.file_name().context("unnamed file")?;
-            self.process_file(file, &out.join(name), opts)
+            let name_text = name.to_string_lossy().into_owned();
+            let output = out.join(name);
+            if opts.resume && !opts.dry_run && output.exists() {
+                let fingerprint = input_fingerprint(file);
+                if let Ok(guard) = progress.lock() {
+                    if let Some(done) = guard.pages.get(&name_text) {
+                        if done.input == fingerprint {
+                            let mut report = done.report.clone();
+                            report.resumed = true;
+                            return Ok(stats_from_report(report));
+                        }
+                    }
+                }
+            }
+            let stats = self.process_file(file, &output, opts)?;
+            if opts.resume && !opts.dry_run {
+                if let Some(report) = stats.page_reports.first() {
+                    if let Ok(mut guard) = progress.lock() {
+                        guard.pages.insert(
+                            name_text,
+                            ProgressPage {
+                                input: input_fingerprint(file),
+                                report: report.clone(),
+                            },
+                        );
+                        save_progress(&guard);
+                    }
+                }
+            }
+            Ok(stats)
         };
 
         let results: Vec<Result<RunStats>> = if opts.jobs > 1 {
@@ -937,6 +1457,8 @@ impl Pipeline {
                 Err(e) => total.errors.push(format!("{e:#}")),
             }
         }
+        // Deterministic report order regardless of worker completion order.
+        total.page_reports.sort_by(|a, b| a.page.cmp(&b.page));
         if total.pages == 0 && !total.errors.is_empty() {
             bail!("{}", total.errors.join("\n"));
         }
@@ -945,76 +1467,566 @@ impl Pipeline {
 
     fn run_archive(&self, input: &Path, out: &Path, opts: &RunOptions) -> Result<RunStats> {
         let target = if out.is_dir() || out.extension().is_none() {
-            fs::create_dir_all(out)?;
+            if !opts.dry_run {
+                fs::create_dir_all(out)?;
+            }
             out.join(input.file_name().context("archive has no name")?)
         } else {
             out.to_path_buf()
         };
+
+        // Never let the output replace the archive we are about to read:
+        // creating the writer first used to truncate the original to an
+        // empty zip before a single entry was read.
+        ensure_distinct_paths(input, &target)?;
 
         let file = fs::File::open(input)
             .with_context(|| format!("cannot open {}", input.display()))?;
         let mut archive = zip::ZipArchive::new(std::io::BufReader::new(file))
             .with_context(|| format!("cannot read archive {}", input.display()))?;
 
-        // A dry run never writes, so the output archive is not even created.
-        let mut writer = if opts.dry_run {
+        // Write to a temporary file in the target directory and rename it
+        // into place only after the whole archive succeeded, so a failure
+        // mid-run leaves any existing output untouched.
+        let mut temp: Option<(PathBuf, zip::ZipWriter<fs::File>)> = if opts.dry_run {
             None
         } else {
             if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
             }
-            let writer_file = fs::File::create(&target)
-                .with_context(|| format!("cannot create {}", target.display()))?;
-            Some(zip::ZipWriter::new(writer_file))
+            if target.is_dir() {
+                bail!("output {} is a directory", target.display());
+            }
+            let (temp_path, temp_file) = create_temp_sibling(&target)?;
+            Some((temp_path, zip::ZipWriter::new(temp_file)))
         };
         let options = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated);
 
-        let mut stats = RunStats::default();
+        // Resume support: finished pages (payload + report) are checkpointed
+        // in a sibling progress directory after every page, atomically. The
+        // fingerprint binds them to this exact input archive and settings;
+        // a different chapter/settings simply starts fresh.
+        let progress_dir = target.parent().unwrap_or_else(|| Path::new(".")).join(format!(
+            ".{}.manhwa-progress",
+            target.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "chapter".into())
+        ));
+        let mut fingerprint_material = format!(
+            "{}|{}|{}|{:?}|{:?}",
+            input_fingerprint(input),
+            self.cfg.source_lang,
+            self.cfg.target_lang,
+            self.cfg.translate.backend,
+            self.cfg.translate.glossary
+        );
         for index in 0..archive.len() {
-            let mut entry = archive.by_index(index)?;
-            if entry.is_dir() {
-                continue;
+            if let Ok(entry) = archive.by_index(index) {
+                fingerprint_material.push_str(&format!(
+                    "|{}:{}:{}",
+                    entry.name(),
+                    entry.size(),
+                    entry.crc32()
+                ));
             }
-            let name = entry.name().to_string();
-            let mut data = Vec::new();
-            entry.read_to_end(&mut data)?;
-
-            let payload = if is_image_name(&name) {
-                let img = image::load_from_memory(&data)
-                    .with_context(|| format!("cannot decode {name}"))?
-                    .to_rgba8();
-                let page = self.process_page(&img, Some(Path::new(&name)))?;
-                stats.pages += 1;
-                stats.bubbles += page.detection.bubbles.len();
-                stats.translated_bubbles += page.bubbles.len();
-                stats.skipped_lines += page.skipped_lines;
-                if opts.dry_run {
-                    for b in &page.bubbles {
-                        println!(
-                            "{name} #{} [{}x{}] {} => {}",
-                            b.id, b.rect.w, b.rect.h, b.source, b.translation
-                        );
+        }
+        let fingerprint = fnv_hex(&fingerprint_material);
+        let progress = Mutex::new(ArchiveProgress::default());
+        if opts.resume && !opts.dry_run {
+            if let Ok(raw) = fs::read_to_string(progress_dir.join("manifest.json")) {
+                if let Ok(saved) = serde_json::from_str::<ArchiveProgress>(&raw) {
+                    if saved.fingerprint == fingerprint {
+                        *progress.lock().unwrap() = saved;
                     }
                 }
-                encode_png(&page.image)?
-            } else {
-                data
-            };
-
-            use std::io::Write;
-            if let Some(writer) = writer.as_mut() {
-                writer.start_file(name, options)?;
-                writer.write_all(&payload)?;
-                stats.bytes_written += payload.len() as u64;
             }
         }
-        if let Some(writer) = writer {
-            writer.finish()?;
+        let save_progress = |progress: &ArchiveProgress| {
+            if fs::create_dir_all(&progress_dir).is_ok() {
+                if let Ok(text) = serde_json::to_string(progress) {
+                    let _ = write_atomic(&progress_dir.join("manifest.json"), text.as_bytes());
+                }
+            }
+        };
+
+        let result = (|| -> Result<RunStats> {
+            let mut stats = RunStats::default();
+            let mut seen_names: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            for index in 0..archive.len() {
+                let mut entry = archive.by_index(index)?;
+                if entry.is_dir() {
+                    continue;
+                }
+                let raw_name = entry.name().to_string();
+                let Some(name) = sanitize_archive_name(&raw_name) else {
+                    stats.warnings.push(format!(
+                        "skipped archive entry with unsafe name {raw_name:?}"
+                    ));
+                    continue;
+                };
+                if name != raw_name {
+                    stats.warnings.push(format!(
+                        "archive entry name sanitised: {raw_name:?} -> {name:?}"
+                    ));
+                }
+                let name = dedupe_archive_name(name, &mut seen_names, &mut stats.warnings);
+                let is_image = is_image_name(&name);
+                if is_image && opts.resume && !opts.dry_run {
+                    let hit = progress
+                        .lock()
+                        .ok()
+                        .and_then(|guard| guard.pages.get(&index).cloned());
+                    if let Some(done) = hit {
+                        if let Ok(payload) =
+                            fs::read(progress_dir.join(format!("{index}.bin")))
+                        {
+                            seen_names.insert(done.out_name.clone());
+                            let mut report = done.report.clone();
+                            report.resumed = true;
+                            let page_stats = stats_from_report(report);
+                            stats.merge(page_stats);
+                            use std::io::Write;
+                            if let Some((_, writer)) = temp.as_mut() {
+                                writer.start_file(done.out_name.clone(), options)?;
+                                writer.write_all(&payload)?;
+                                stats.bytes_written += payload.len() as u64;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                // Bound decompression before allocating: image entries get
+                // the encoded-image cap, other entries a generous file cap.
+                let cap = if is_image {
+                    imageops::MAX_ENCODED_IMAGE_BYTES as u64
+                } else {
+                    MAX_ARCHIVE_ENTRY_BYTES
+                };
+                if entry.size() > cap {
+                    bail!(
+                        "archive entry {name} is {} bytes uncompressed, over the {cap}-byte limit",
+                        entry.size()
+                    );
+                }
+                let mut data = Vec::new();
+                entry.by_ref().take(cap + 1).read_to_end(&mut data)?;
+                if data.len() as u64 > cap {
+                    bail!("archive entry {name} exceeds the {cap}-byte limit");
+                }
+
+                let mut out_name = name.clone();
+                let payload = if is_image {
+                    let img = imageops::decode_rgba_limited(&data)
+                        .with_context(|| format!("cannot decode {name}"))?;
+                    let page = self.process_page(&img, Some(Path::new(&name)))?;
+                    let page_stats = stats_from_page_named(&page, &name);
+                    stats.pages += page_stats.pages;
+                    stats.bubbles += page_stats.bubbles;
+                    stats.translated_bubbles += page_stats.translated_bubbles;
+                    stats.skipped_bubbles += page_stats.skipped_bubbles;
+                    stats.skipped_lines += page_stats.skipped_lines;
+                    stats.page_reports.extend(page_stats.page_reports.clone());
+                    for warning in &page.warnings {
+                        stats.warnings.push(format!("{name}: {warning}"));
+                    }
+                    if opts.dry_run {
+                        for b in &page.bubbles {
+                            println!(
+                                "{name} #{} [{}x{}] {} => {}",
+                                b.id, b.rect.w, b.rect.h, b.source, b.translation
+                            );
+                        }
+                    }
+                    match encode_for_name(&page.image, &name) {
+                        Ok(bytes) => bytes,
+                        Err(e) => {
+                            // Never write PNG bytes under a .jpg name (some
+                            // readers reject it): fall back to PNG and say so
+                            // in the entry name.
+                            stats.warnings.push(format!(
+                                "{name}: cannot encode as its extension ({e}); stored as PNG"
+                            ));
+                            out_name = replace_extension(&name, "png");
+                            out_name =
+                                dedupe_archive_name(out_name, &mut seen_names, &mut stats.warnings);
+                            encode_png(&page.image)?
+                        }
+                    }
+                } else {
+                    data
+                };
+
+                if is_image && opts.resume && !opts.dry_run {
+                    // Checkpoint this finished page before moving on.
+                    if fs::create_dir_all(&progress_dir).is_ok()
+                        && write_atomic(
+                            &progress_dir.join(format!("{index}.bin")),
+                            &payload,
+                        )
+                        .is_ok()
+                    {
+                        if let Ok(mut guard) = progress.lock() {
+                            guard.fingerprint = fingerprint.clone();
+                            if let Some(report) = stats.page_reports.last() {
+                                guard.pages.insert(
+                                    index,
+                                    ProgressPageNamed {
+                                        out_name: out_name.clone(),
+                                        report: report.clone(),
+                                    },
+                                );
+                            }
+                            save_progress(&guard);
+                        }
+                    }
+                }
+                use std::io::Write;
+                if let Some((_, writer)) = temp.as_mut() {
+                    writer.start_file(out_name, options)?;
+                    writer.write_all(&payload)?;
+                    stats.bytes_written += payload.len() as u64;
+                }
+            }
+            stats.page_reports.sort_by(|a, b| a.page.cmp(&b.page));
+            Ok(stats)
+        })();
+
+        if result.is_ok() && opts.resume && !opts.dry_run {
+            // Chapter finished: checkpoints are no longer needed.
+            let _ = fs::remove_dir_all(&progress_dir);
         }
-        Ok(stats)
+        match (result, temp) {
+            (Ok(stats), Some((temp_path, writer))) => {
+                let finished = writer.finish().and_then(|file| {
+                    file.sync_all()?;
+                    Ok(file)
+                });
+                match finished {
+                    Ok(_) => {
+                        fs::rename(&temp_path, &target).with_context(|| {
+                            format!("cannot move {} into place", target.display())
+                        })?;
+                        Ok(stats)
+                    }
+                    Err(e) => {
+                        let _ = fs::remove_file(&temp_path);
+                        Err(e.into())
+                    }
+                }
+            }
+            (Ok(stats), None) => Ok(stats),
+            (Err(e), Some((temp_path, _writer))) => {
+                let _ = fs::remove_file(&temp_path);
+                Err(e)
+            }
+            (Err(e), None) => Err(e),
+        }
     }
 }
+/// Cap for a single non-image archive entry, so a crafted `.cbz` cannot
+/// exhaust memory while being copied through.
+const MAX_ARCHIVE_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Lexically normalised absolute form of `path`, resolving `.`/`..` and, when
+/// the path (or its parent) exists, symlinks too.
+fn normalized_absolute(path: &Path) -> PathBuf {
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return canonical;
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    // Resolve symlinks in the longest existing prefix, then normalise the rest.
+    let mut prefix = absolute.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let base = loop {
+        if let Ok(canonical) = fs::canonicalize(prefix) {
+            break canonical;
+        }
+        match (prefix.parent(), prefix.file_name()) {
+            (Some(parent), Some(name)) => {
+                tail.push(name.to_os_string());
+                prefix = parent;
+            }
+            _ => break prefix.to_path_buf(),
+        }
+    };
+    let mut out = base;
+    for part in tail.iter().rev() {
+        if part == ".." {
+            out.pop();
+        } else if part != "." {
+            out.push(part);
+        }
+    }
+    out
+}
+
+fn ensure_distinct_paths(input: &Path, target: &Path) -> Result<()> {
+    if normalized_absolute(input) == normalized_absolute(target) {
+        bail!(
+            "output {} is the same file as the input archive; refusing to overwrite it",
+            target.display()
+        );
+    }
+    Ok(())
+}
+
+/// Create a fresh temporary file next to `target` (same filesystem, so the
+/// final rename is atomic).
+fn create_temp_sibling(target: &Path) -> Result<(PathBuf, fs::File)> {
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "archive".to_string());
+    for attempt in 0..100u32 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let candidate = parent.join(format!(
+            ".{stem}.tmp-{}-{nanos}-{attempt}",
+            std::process::id()
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("cannot create {}", candidate.display()))
+            }
+        }
+    }
+    bail!("cannot create a temporary file next to {}", target.display())
+}
+
+fn stats_from_page_named(page: &PageOutput, name: &str) -> RunStats {
+    let translated = page.bubbles.iter().filter(|b| b.warning.is_none()).count();
+    let skipped = page.bubbles.iter().filter(|b| b.warning.is_some()).count();
+    RunStats {
+        pages: 1,
+        bubbles: page.bubbles.len(),
+        translated_bubbles: translated,
+        skipped_bubbles: skipped,
+        skipped_lines: page.skipped_lines,
+        warnings: page.warnings.clone(),
+        page_reports: vec![PageReport {
+            page: name.to_string(),
+            bubbles: page.bubbles.len(),
+            translated,
+            skipped,
+            skipped_lines: page.skipped_lines,
+            resumed: false,
+            warnings: page.warnings.clone(),
+        }],
+        ..Default::default()
+    }
+}
+
+fn stats_from_report(report: PageReport) -> RunStats {
+    RunStats {
+        pages: 1,
+        bubbles: report.bubbles,
+        translated_bubbles: report.translated,
+        skipped_bubbles: report.skipped,
+        skipped_lines: report.skipped_lines,
+        resumed_pages: usize::from(report.resumed),
+        warnings: report.warnings.clone(),
+        page_reports: vec![report],
+        ..Default::default()
+    }
+}
+
+/// Write `bytes` to `path` atomically: temp sibling, fsync, rename. A
+/// crash mid-write never leaves a half-written page that a later resume
+/// would mistake for a finished one.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let (temp_path, mut temp_file) = create_temp_sibling(path)?;
+    let result = (|| -> Result<()> {
+        use std::io::Write;
+        temp_file.write_all(bytes)?;
+        temp_file.sync_all()?;
+        drop(temp_file);
+        fs::rename(&temp_path, path)
+            .with_context(|| format!("cannot move {} into place", path.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    result
+}
+
+/// Progress manifest for folder chapters: page name -> report + input
+/// fingerprint, rewritten atomically after every finished page.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct DirProgress {
+    pages: HashMap<String, ProgressPage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ProgressPage {
+    /// Input size+mtime fingerprint when the page was finished.
+    input: String,
+    report: PageReport,
+}
+
+/// Archive progress: finished page payloads kept next to the target so an
+/// interrupted chapter resumes instead of re-translating every page.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct ArchiveProgress {
+    fingerprint: String,
+    pages: HashMap<usize, ProgressPageNamed>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ProgressPageNamed {
+    out_name: String,
+    report: PageReport,
+}
+
+fn fnv_hex(text: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in text.bytes() {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn input_fingerprint(path: &Path) -> String {
+    match fs::metadata(path) {
+        Ok(m) => {
+            let modified = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            format!("{}:{modified}", m.len())
+        }
+        Err(_) => "missing".to_string(),
+    }
+}
+
+/// Make an archive entry name safe to write back out: no absolute paths,
+/// no `..` traversal (Zip-Slip when a reader extracts the result), no
+/// backslash separators, no drive prefix. Returns `None` when nothing
+/// usable remains.
+fn sanitize_archive_name(name: &str) -> Option<String> {
+    let unified = name.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for part in unified.split('/') {
+        match part {
+            "" | "." | ".." => continue,
+            _ => parts.push(part),
+        }
+    }
+    // Drop a leading drive component like `C:`.
+    if parts
+        .first()
+        .map(|p| p.len() == 2 && p.ends_with(':'))
+        .unwrap_or(false)
+    {
+        parts.remove(0);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn dedupe_archive_name(
+    name: String,
+    seen: &mut std::collections::HashSet<String>,
+    warnings: &mut Vec<String>,
+) -> String {
+    if seen.insert(name.clone()) {
+        return name;
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem.to_string(), format!(".{ext}")),
+        _ => (name.clone(), String::new()),
+    };
+    for n in 2.. {
+        let candidate = format!("{stem}-{n}{ext}");
+        if seen.insert(candidate.clone()) {
+            warnings.push(format!(
+                "duplicate archive entry {name:?} renamed to {candidate:?}"
+            ));
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+fn replace_extension(name: &str, ext: &str) -> String {
+    match name.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => format!("{stem}.{ext}"),
+        _ => format!("{name}.{ext}"),
+    }
+}
+
+/// Encode a page in the format its file name claims.
+fn encode_for_name(img: &RgbaImage, name: &str) -> Result<Vec<u8>> {
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let format = match ext.as_str() {
+        "jpg" | "jpeg" => ImageFormat::Jpeg,
+        "webp" => ImageFormat::WebP,
+        "bmp" => ImageFormat::Bmp,
+        "tif" | "tiff" => ImageFormat::Tiff,
+        "gif" => ImageFormat::Gif,
+        _ => ImageFormat::Png,
+    };
+    encode_image(img, format)
+}
+
+fn encode_image(img: &RgbaImage, format: ImageFormat) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    if format == ImageFormat::Jpeg {
+        // JPEG cannot store alpha; flatten onto white first.
+        let mut flat = RgbaImage::from_pixel(img.width(), img.height(), image::Rgba([255, 255, 255, 255]));
+        for (dst, src) in flat.pixels_mut().zip(img.pixels()) {
+            let a = src.0[3] as u32;
+            for c in 0..3 {
+                dst.0[c] = ((src.0[c] as u32 * a + 255 * (255 - a)) / 255) as u8;
+            }
+        }
+        DynamicImage::ImageRgba8(flat)
+            .to_rgb8()
+            .write_to(&mut Cursor::new(&mut buf), format)
+            .context("cannot encode image")?;
+    } else {
+        DynamicImage::ImageRgba8(img.clone())
+            .write_to(&mut Cursor::new(&mut buf), format)
+            .context("cannot encode image")?;
+    }
+    Ok(buf)
+}
+
 
 fn join_lines(lines: &[TextLine]) -> String {
     let mut out = String::new();
@@ -1078,43 +2090,40 @@ fn is_archive(path: &Path) -> bool {
     )
 }
 
+
+/// Where a preview image goes for a given requested output path.
+fn preview_target(out: &Path, page_name: &str) -> PathBuf {
+    let ext = out
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if is_image_name(&format!("page.{ext}")) && !ext.is_empty() {
+        return out.to_path_buf();
+    }
+    if matches!(ext.as_str(), "cbz" | "zip") {
+        let stem = out
+            .file_stem()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "chapter".to_string());
+        return out.with_file_name(format!("{stem}-preview.png"));
+    }
+    let stem = Path::new(page_name)
+        .file_stem()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "page".to_string());
+    out.join(format!("{stem}-preview.png"))
+}
+
 fn save_image(img: &RgbaImage, path: &Path) -> Result<u64> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
     }
-    let lower = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("png")
-        .to_ascii_lowercase();
-    let format = match lower.as_str() {
-        "jpg" | "jpeg" => ImageFormat::Jpeg,
-        "webp" => ImageFormat::WebP,
-        "bmp" => ImageFormat::Bmp,
-        "tif" | "tiff" => ImageFormat::Tiff,
-        _ => ImageFormat::Png,
-    };
-    // JPEG cannot store alpha; flatten onto white first.
-    let payload = if format == ImageFormat::Jpeg {
-        let mut flat = DynamicImage::ImageRgba8(img.clone()).to_rgb8();
-        for px in flat.pixels_mut() {
-            let _ = px;
-        }
-        let mut buf = Vec::new();
-        DynamicImage::ImageRgb8(flat)
-            .write_to(&mut Cursor::new(&mut buf), format)
-            .context("cannot encode image")?;
-        buf
-    } else {
-        let mut buf = Vec::new();
-        DynamicImage::ImageRgba8(img.clone())
-            .write_to(&mut Cursor::new(&mut buf), format)
-            .context("cannot encode image")?;
-        buf
-    };
-    fs::write(path, &payload).with_context(|| format!("cannot write {}", path.display()))?;
+    let name = path.to_string_lossy();
+    let payload = encode_for_name(img, &name)?;
+    write_atomic(path, &payload)?;
     Ok(payload.len() as u64)
 }
 
@@ -1131,6 +2140,7 @@ struct DebugReport<'a> {
     page: String,
     bubbles: &'a [BubbleResult],
     skipped_lines: usize,
+    warnings: &'a [String],
 }
 
 fn write_debug(page: &PageOutput, output: &Path) -> Result<()> {
@@ -1139,10 +2149,10 @@ fn write_debug(page: &PageOutput, output: &Path) -> Result<()> {
         page: page.display_name(),
         bubbles: &page.bubbles,
         skipped_lines: page.skipped_lines,
+        warnings: &page.warnings,
     };
     let text = serde_json::to_string_pretty(&report)?;
-    fs::write(&json_path, text)
-        .with_context(|| format!("cannot write {}", json_path.display()))?;
+    write_atomic(&json_path, text.as_bytes())?;
 
     let labels: Vec<u32> = page.detection.bubbles.iter().map(|b| b.label).collect();
     let overlay = imageops::highlight_labels(&page.image, &page.detection.labels, &labels);
@@ -1322,17 +2332,443 @@ mod tests {
         assert_eq!(block.len(), 3);
     }
 
+    fn test_pipeline() -> Pipeline {
+        let mut cfg = Config::default();
+        cfg.ocr.backend = crate::config::OcrBackend::None;
+        Pipeline::new(cfg).unwrap()
+    }
+
+    fn write_cbz(path: &Path, entries: &[(&str, &[u8])]) {
+        use std::io::Write;
+        let file = fs::File::create(path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, data) in entries {
+            writer.start_file(*name, options).unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    fn temp_test_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "manhwa-archive-test-{label}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
-    fn fill_exclusion_keeps_other_rects() {
-        let mut img = RgbaImage::from_pixel(20, 20, Rgba([255, 255, 255, 255]));
-        let exclude = Rect::new(5, 5, 10, 10);
-        fill_rect_solid_excluding(
-            &mut img,
-            Rect::new(0, 0, 20, 20),
-            [0, 0, 0, 255],
-            &[exclude],
+    fn archive_refuses_same_input_and_output_path() {
+        let dir = temp_test_dir("same");
+        let input = dir.join("chapter.cbz");
+        write_cbz(&input, &[("notes.txt", b"hello")]);
+        let before = fs::read(&input).unwrap();
+
+        let err = test_pipeline()
+            .run(&input, &input, &RunOptions::default())
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("same file"), "{err:#}");
+        assert_eq!(fs::read(&input).unwrap(), before, "original archive untouched");
+        // Also via a `./` alias of the same path.
+        let alias = dir.join("./chapter.cbz");
+        assert!(test_pipeline()
+            .run(&input, &alias, &RunOptions::default())
+            .is_err());
+        assert_eq!(fs::read(&input).unwrap(), before);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_writes_atomically_and_preserves_output_on_failure() {
+        let dir = temp_test_dir("atomic");
+        let mut png = Vec::new();
+        RgbaImage::from_pixel(60, 80, Rgba([255, 255, 255, 255]))
+            .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+            .unwrap();
+        let input = dir.join("in.cbz");
+        write_cbz(&input, &[("001.png", &png), ("notes.txt", b"keep me")]);
+        let target = dir.join("out.cbz");
+        fs::write(&target, b"previous output").unwrap();
+
+        let stats = test_pipeline()
+            .run(&input, &target, &RunOptions::default())
+            .unwrap();
+        assert_eq!(stats.pages, 1);
+        let archive = zip::ZipArchive::new(Cursor::new(fs::read(&target).unwrap())).unwrap();
+        assert_eq!(archive.len(), 2);
+
+        // A corrupt page must fail without touching the existing output and
+        // without leaving the temporary file behind.
+        let bad = dir.join("bad.cbz");
+        write_cbz(&bad, &[("001.png", b"not an image")]);
+        let before = fs::read(&target).unwrap();
+        assert!(test_pipeline()
+            .run(&bad, &target, &RunOptions::default())
+            .is_err());
+        assert_eq!(fs::read(&target).unwrap(), before);
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_names_are_sanitised_and_deduped() {
+        assert_eq!(sanitize_archive_name("../evil.png").unwrap(), "evil.png");
+        assert_eq!(sanitize_archive_name("/abs/path.png").unwrap(), "abs/path.png");
+        assert_eq!(
+            sanitize_archive_name("a\\..\\b.png").unwrap(),
+            "a/b.png"
         );
-        assert_eq!(img.get_pixel(8, 8).0, [255, 255, 255, 255]);
-        assert_eq!(img.get_pixel(15, 15).0, [0, 0, 0, 255]);
+        assert_eq!(sanitize_archive_name("C:/x.png").unwrap(), "x.png");
+        assert_eq!(sanitize_archive_name("001.png").unwrap(), "001.png");
+        assert!(sanitize_archive_name("../..").is_none());
+        let mut seen = std::collections::HashSet::new();
+        let mut warnings = Vec::new();
+        assert_eq!(dedupe_archive_name("a.png".into(), &mut seen, &mut warnings), "a.png");
+        assert_eq!(dedupe_archive_name("a.png".into(), &mut seen, &mut warnings), "a-2.png");
+        assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn archive_page_is_encoded_as_its_extension_claims() {
+        let img = RgbaImage::from_pixel(20, 20, Rgba([200, 30, 30, 255]));
+        let jpeg = encode_for_name(&img, "001.jpg").unwrap();
+        assert_eq!(&jpeg[..2], &[0xFF, 0xD8], "JPEG magic, not PNG-in-.jpg");
+        let png = encode_for_name(&img, "001.png").unwrap();
+        assert_eq!(&png[..4], &[0x89, b'P', b'N', b'G']);
+    }
+
+    #[test]
+    fn archive_sanitises_dangerous_entry_names() {
+        let dir = temp_test_dir("slip");
+        let mut png = Vec::new();
+        RgbaImage::from_pixel(60, 80, Rgba([255, 255, 255, 255]))
+            .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+            .unwrap();
+        let input = dir.join("in.cbz");
+        write_cbz(&input, &[("../001.jpg", &png), ("001.jpg", &png)]);
+        let target = dir.join("out.cbz");
+        let stats = test_pipeline()
+            .run(&input, &target, &RunOptions::default())
+            .unwrap();
+        assert!(!stats.warnings.is_empty(), "sanitising must be reported");
+        let mut archive =
+            zip::ZipArchive::new(Cursor::new(fs::read(&target).unwrap())).unwrap();
+        let names: Vec<String> = (0..archive.len())
+            .map(|i| archive.by_index(i).unwrap().name().to_string())
+            .collect();
+        assert!(names.iter().all(|n| !n.contains("..")), "names: {names:?}");
+        assert_eq!(names.len(), 2);
+        assert_ne!(names[0], names[1], "duplicates renamed");
+        // .jpg entries really contain JPEG now.
+        let mut first = archive.by_index(0).unwrap();
+        let mut head = [0u8; 2];
+        first.read_exact(&mut head).unwrap();
+        assert_eq!(head, [0xFF, 0xD8]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missed_bubble_and_invalid_translation_warn_instead_of_silence() {
+        // One bubble with OCR text whose translation backend is
+        // passthrough (English stays English = invalid for Arabic), and
+        // one detected bubble with no OCR line at all.
+        let mut img = RgbaImage::from_pixel(500, 500, Rgba([60, 70, 100, 255]));
+        for (cx, cy) in [(140, 140), (360, 360)] {
+            for y in 0..500 {
+                for x in 0..500 {
+                    let dx = (x as f32 - cx as f32) / 100.0;
+                    let dy = (y as f32 - cy as f32) / 80.0;
+                    if dx * dx + dy * dy <= 1.0 {
+                        img.put_pixel(x, y, Rgba([252, 252, 250, 255]));
+                    }
+                }
+            }
+        }
+        let lines = vec![line(Rect::new(90, 120, 100, 24), "HELLO THERE")];
+        let page = test_pipeline().process_page_with_lines(&img, lines).unwrap();
+        assert!(
+            page.warnings.iter().any(|w| w.contains("no OCR text")),
+            "warnings: {:?}",
+            page.warnings
+        );
+        assert!(
+            page.bubbles.iter().any(|b| b.warning.is_some()),
+            "invalid translation must be reported: {:?}",
+            page.bubbles
+        );
+        // Original lettering area untouched (nothing drawn over it).
+        assert_eq!(page.image.get_pixel(140, 140).0[..3], [252, 252, 250]);
+    }
+
+
+    /// Records every request; optionally fails contextual ones.
+    struct FakeTranslator {
+        log: std::sync::Arc<Mutex<Vec<(Vec<String>, Option<String>)>>>,
+        fail_context: bool,
+    }
+
+    impl Translator for FakeTranslator {
+        fn name(&self) -> &str {
+            "fake"
+        }
+        fn supports_context(&self) -> bool {
+            true
+        }
+        fn translate(&self, job: &TranslateJob) -> Result<Vec<String>> {
+            self.log
+                .lock()
+                .unwrap()
+                .push((job.items.clone(), job.context.clone()));
+            if self.fail_context && job.context.is_some() {
+                bail!("contextual request exploded");
+            }
+            Ok(job.items.iter().map(|item| format!("ترجمة: {item}")).collect())
+        }
+    }
+
+    fn fake_pipeline(
+        fail_context: bool,
+        cache_path: Option<PathBuf>,
+    ) -> (Pipeline, std::sync::Arc<Mutex<Vec<(Vec<String>, Option<String>)>>>) {
+        let log = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let mut pipeline = test_pipeline();
+        pipeline.translator = Box::new(FakeTranslator {
+            log: log.clone(),
+            fail_context,
+        });
+        pipeline.cache = Mutex::new(TranslationCache::new(
+            cache_path.is_some(),
+            cache_path,
+            100,
+        ));
+        (pipeline, log)
+    }
+
+    #[test]
+    fn contextual_request_sends_whole_page_dialogue() {
+        let (pipeline, log) = fake_pipeline(false, None);
+        let items = vec!["Where is Rowoon?".to_string(), "He left.".to_string()];
+        let mut warnings = Vec::new();
+        let out = pipeline.translate_all(&items, &mut warnings).unwrap();
+        assert_eq!(out.len(), 2);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 1, "one contextual request: {log:?}");
+        let context = log[0].1.as_deref().expect("context sent");
+        assert!(context.contains("1. Where is Rowoon?"), "{context}");
+        assert!(context.contains("2. He left."), "{context}");
+    }
+
+    #[test]
+    fn contextual_failure_falls_back_to_individual_with_warning() {
+        let (pipeline, log) = fake_pipeline(true, None);
+        let items = vec![
+            "First.".to_string(),
+            "Second.".to_string(),
+            "Third.".to_string(),
+        ];
+        let mut warnings = Vec::new();
+        let out = pipeline.translate_all(&items, &mut warnings).unwrap();
+        assert_eq!(out.len(), 3, "page still translated: {out:?}");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("contextual") && w.contains("individually")),
+            "fallback must be reported: {warnings:?}"
+        );
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 4, "1 contextual + 3 individual: {log:?}");
+        assert!(log[0].1.is_some());
+        assert!(log[1..].iter().all(|(items, ctx)| items.len() == 1 && ctx.is_none()));
+    }
+
+    #[test]
+    fn cache_and_dedupe_avoid_repeat_requests() {
+        let dir = temp_test_dir("cache");
+        let cache_path = dir.join("translations.json");
+        let items = vec![
+            "What?!".to_string(),
+            "What?!".to_string(),
+            "Why?".to_string(),
+        ];
+        let mut warnings = Vec::new();
+
+        let (pipeline, log) = fake_pipeline(false, Some(cache_path.clone()));
+        let out = pipeline.translate_all(&items, &mut warnings).unwrap();
+        assert_eq!(out[0], out[1]);
+        {
+            let log = log.lock().unwrap();
+            assert_eq!(log.len(), 1);
+            assert_eq!(log[0].0.len(), 2, "duplicate line sent once: {log:?}");
+        }
+        // Same run again: fully cached, no request at all.
+        pipeline.translate_all(&items, &mut warnings).unwrap();
+        assert_eq!(log.lock().unwrap().len(), 1);
+
+        // New run (new Pipeline, same cache file): still no request.
+        let (pipeline2, log2) = fake_pipeline(false, Some(cache_path.clone()));
+        let out2 = pipeline2.translate_all(&items, &mut warnings).unwrap();
+        assert_eq!(out, out2);
+        assert!(log2.lock().unwrap().is_empty(), "cache file must hit");
+
+        // A different style is a different translation: cache must miss.
+        let (mut pipeline3, log3) = fake_pipeline(false, Some(cache_path));
+        pipeline3.cfg.translate.style_prompt = Some("دارجة خفيفة".to_string());
+        pipeline3.translate_all(&items, &mut warnings).unwrap();
+        assert_eq!(log3.lock().unwrap().len(), 1, "style change must re-translate");
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn chapter_report_counts_translated_skipped_and_warnings() {
+        let mut stats = RunStats::default();
+        stats.merge(stats_from_report(PageReport {
+            page: "001.png".into(),
+            bubbles: 3,
+            translated: 2,
+            skipped: 1,
+            skipped_lines: 1,
+            resumed: false,
+            warnings: vec!["bubble 2 at 10,20: overflow".into()],
+        }));
+        stats.merge(stats_from_report(PageReport {
+            page: "002.png".into(),
+            bubbles: 1,
+            translated: 1,
+            skipped: 0,
+            skipped_lines: 0,
+            resumed: true,
+            warnings: vec![],
+        }));
+        let report = stats.chapter_report();
+        assert_eq!(report.pages, 2);
+        assert_eq!(report.translated_bubbles, 3);
+        assert_eq!(report.skipped_bubbles, 1);
+        assert_eq!(report.resumed_pages, 1);
+        let lines = stats.summary_lines().join("\n");
+        assert!(lines.contains("001.png: bubbles=3 translated=2 skipped=1"), "{lines}");
+        assert!(lines.contains("warning [001.png]: bubble 2 at 10,20"), "{lines}");
+        assert!(lines.contains("(resumed)"), "{lines}");
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(json.contains("\"skipped_bubbles\":1"), "{json}");
+    }
+
+    #[test]
+    fn folder_chapter_resumes_without_reprocessing() {
+        let dir = temp_test_dir("resume-dir");
+        let input = dir.join("in");
+        let out = dir.join("out");
+        fs::create_dir_all(&input).unwrap();
+        for name in ["001.png", "002.png"] {
+            RgbaImage::from_pixel(60, 80, Rgba([255, 255, 255, 255]))
+                .save(input.join(name))
+                .unwrap();
+        }
+        let opts = RunOptions { resume: true, ..Default::default() };
+        let first = test_pipeline().run(&input, &out, &opts).unwrap();
+        assert_eq!(first.pages, 2);
+        assert_eq!(first.resumed_pages, 0);
+        assert_eq!(first.page_reports.len(), 2);
+        assert!(out.join(".manhwa-progress.json").exists(), "manifest checkpointed");
+
+        // Second run (as after an interruption): both pages resumed, and
+        // the report still carries their original counts.
+        let second = test_pipeline().run(&input, &out, &opts).unwrap();
+        assert_eq!(second.pages, 2);
+        assert_eq!(second.resumed_pages, 2);
+        assert!(second.page_reports.iter().all(|r| r.resumed));
+
+        // Without resume the pages are processed again.
+        let third = test_pipeline().run(&input, &out, &RunOptions::default()).unwrap();
+        assert_eq!(third.resumed_pages, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_processes_one_page_without_writing_the_chapter() {
+        let dir = temp_test_dir("preview");
+        let mut png = Vec::new();
+        RgbaImage::from_pixel(60, 80, Rgba([255, 255, 255, 255]))
+            .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+            .unwrap();
+        let input = dir.join("chapter.cbz");
+        write_cbz(&input, &[("001.png", &png), ("002.png", &png), ("notes.txt", b"x")]);
+        let archive_out = dir.join("chapter-translated.cbz");
+        let opts = RunOptions {
+            preview_page: Some(2),
+            resume: true,
+            ..Default::default()
+        };
+        let stats = test_pipeline().run(&input, &archive_out, &opts).unwrap();
+        assert_eq!(stats.pages, 1);
+        assert_eq!(stats.page_reports[0].page, "002.png");
+        assert!(stats.warnings[0].contains("preview of page 2"), "{:?}", stats.warnings);
+        // Preview image written beside the would-be archive; the archive
+        // and any checkpoint state are not.
+        assert!(dir.join("chapter-translated-preview.png").exists());
+        assert!(!archive_out.exists(), "final archive not written");
+        assert!(!dir.join(".chapter-translated.manhwa-progress").exists());
+
+        // Out-of-range page is an error naming the real page count.
+        let err = test_pipeline()
+            .run(&input, &archive_out, &RunOptions { preview_page: Some(9), ..Default::default() })
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("has 2 page(s)"), "{err:#}");
+
+        // Folder preview writes <page>-preview.png inside the out folder
+        // and no progress manifest.
+        let pages = dir.join("pages");
+        fs::create_dir_all(&pages).unwrap();
+        RgbaImage::from_pixel(60, 80, Rgba([255, 255, 255, 255]))
+            .save(pages.join("001.png"))
+            .unwrap();
+        let out_dir = dir.join("out");
+        let stats = test_pipeline()
+            .run(&pages, &out_dir, &RunOptions { preview_page: Some(1), resume: true, ..Default::default() })
+            .unwrap();
+        assert_eq!(stats.pages, 1);
+        assert!(out_dir.join("001-preview.png").exists());
+        assert!(!out_dir.join(".manhwa-progress.json").exists(), "no manifest in preview");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_checkpoints_finished_pages_on_failure_and_cleans_up() {
+        let dir = temp_test_dir("resume-cbz");
+        let mut png = Vec::new();
+        RgbaImage::from_pixel(60, 80, Rgba([255, 255, 255, 255]))
+            .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+            .unwrap();
+        // Page 2 is corrupt: the run fails after page 1, which must be
+        // checkpointed for a later resume.
+        let input = dir.join("in.cbz");
+        write_cbz(&input, &[("001.png", &png), ("002.png", b"not an image")]);
+        let target = dir.join("out.cbz");
+        let opts = RunOptions { resume: true, ..Default::default() };
+        assert!(test_pipeline().run(&input, &target, &opts).is_err());
+        let progress_dir = dir.join(".out.manhwa-progress");
+        let manifest: ArchiveProgress = serde_json::from_str(
+            &fs::read_to_string(progress_dir.join("manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest.pages.len(), 1, "finished page checkpointed");
+        assert!(progress_dir.join("0.bin").exists());
+        assert!(!target.exists(), "no partial chapter written");
+
+        // A clean chapter completes and removes its checkpoints.
+        let good = dir.join("good.cbz");
+        write_cbz(&good, &[("001.png", &png), ("002.png", &png)]);
+        let stats = test_pipeline().run(&good, &target, &opts).unwrap();
+        assert_eq!(stats.pages, 2);
+        assert_eq!(stats.page_reports.len(), 2);
+        assert!(!progress_dir.exists(), "checkpoints cleaned after success");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

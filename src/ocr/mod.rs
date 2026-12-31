@@ -12,6 +12,7 @@ use anyhow::Result;
 use image::RgbaImage;
 
 use crate::config::{OcrBackend, OcrConfig};
+use crate::net;
 use crate::types::{Lang, TextLine};
 
 pub mod http;
@@ -43,17 +44,23 @@ pub fn build(cfg: &OcrConfig, source_lang: Lang) -> Result<Box<dyn OcrEngine>> {
             psm: cfg.psm,
             min_confidence: cfg.min_confidence,
             upscale: cfg.upscale,
+            enhance: cfg.enhance,
         }),
-        OcrBackend::Http => Box::new(http::HttpOcr {
-            endpoint: cfg
+        OcrBackend::Http => {
+            let endpoint = cfg
                 .http_endpoint
                 .clone()
-                .ok_or_else(|| anyhow::anyhow!("ocr.http_endpoint is required for the http backend"))?,
-            api_key: cfg.http_api_key.clone(),
-            languages: langs,
-            min_confidence: cfg.min_confidence,
-            upscale: cfg.upscale,
-            timeout_secs: cfg.timeout_secs,
-        }),
+                .ok_or_else(|| anyhow::anyhow!("ocr.http_endpoint is required for the http backend"))?;
+            net::ensure_secure_endpoint(&endpoint, cfg.http_api_key.is_some())?;
+            Box::new(http::HttpOcr {
+                endpoint,
+                api_key: cfg.http_api_key.clone(),
+                languages: langs,
+                min_confidence: cfg.min_confidence,
+                upscale: cfg.upscale,
+                enhance: cfg.enhance,
+                timeout_secs: cfg.timeout_secs,
+            })
+        }
     })
 }

@@ -22,6 +22,7 @@ pub struct HttpOcr {
     pub languages: Vec<String>,
     pub min_confidence: f32,
     pub upscale: f32,
+    pub enhance: bool,
     pub timeout_secs: u64,
 }
 
@@ -53,8 +54,10 @@ impl OcrEngine for HttpOcr {
     fn recognize(&self, page: &RgbaImage, _source: Option<&Path>) -> Result<Vec<TextLine>> {
         use base64::Engine as _;
 
-        let scale = if self.upscale > 1.0 { self.upscale } else { 1.0 };
-        let working = imageops::resize(page, scale);
+        // OCR gets an enhanced working copy (upscale + contrast +
+        // sharpen); the page itself stays untouched for the later
+        // stages, and boxes are scaled back by the effective factor.
+        let (working, scale) = imageops::enhance_for_ocr(page, self.upscale, self.enhance);
 
         let mut png = Vec::new();
         image::DynamicImage::ImageRgba8(working)

@@ -50,6 +50,7 @@ impl Config {
             anyhow::bail!("target_lang must be a concrete language, not `auto`");
         }
         self.detect.validate()?;
+        self.ocr.validate()?;
         self.render.validate()?;
         self.translate.validate()?;
         Ok(())
@@ -79,6 +80,11 @@ pub struct DetectConfig {
     pub reading_order_row: u32,
     /// Extra padding added around a detected bubble when being processed.
     pub pad_px: u32,
+    /// Also detect coloured / gradient bubbles (pastel, tinted, dark with
+    /// light lettering) that the bright-paper pass misses. Candidates must
+    /// be locally smooth regions enclosing contrasting lettering, which
+    /// keeps flat artwork (sky, clothing) from becoming phantom bubbles.
+    pub colored: bool,
 }
 
 impl Default for DetectConfig {
@@ -94,6 +100,7 @@ impl Default for DetectConfig {
             border_margin_px: 4,
             reading_order_row: 24,
             pad_px: 3,
+            colored: true,
         }
     }
 }
@@ -145,6 +152,9 @@ pub struct OcrConfig {
     pub min_confidence: f32,
     /// Upscale the page before OCR; webtoon text is often tiny.
     pub upscale: f32,
+    /// Contrast-stretch + sharpen the OCR working copy (never the page
+    /// itself, which detection/inpainting/rendering keep using untouched).
+    pub enhance: bool,
     pub tesseract_bin: String,
     pub http_endpoint: Option<String>,
     pub http_api_key: Option<String>,
@@ -159,6 +169,7 @@ impl Default for OcrConfig {
             psm: 6,
             min_confidence: 0.35,
             upscale: 2.0,
+            enhance: true,
             tesseract_bin: "tesseract".into(),
             http_endpoint: None,
             http_api_key: None,
@@ -194,6 +205,18 @@ impl FromStr for TranslateBackend {
     }
 }
 
+impl OcrConfig {
+    fn validate(&self) -> Result<()> {
+        if !self.upscale.is_finite() || !(0.25..=4.0).contains(&self.upscale) {
+            anyhow::bail!("ocr: upscale must be a finite number in [0.25, 4]");
+        }
+        if !self.min_confidence.is_finite() || !(0.0..=1.0).contains(&self.min_confidence) {
+            anyhow::bail!("ocr: min_confidence must be in [0, 1]");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TranslateConfig {
@@ -211,6 +234,20 @@ pub struct TranslateConfig {
     pub glossary: BTreeMap<String, String>,
     /// Free-form instruction appended to the LLM system prompt.
     pub style_prompt: Option<String>,
+    /// Send the page's whole dialogue as context to backends that support
+    /// it (the OpenAI-compatible one), so pronouns, speaker switches and
+    /// name consistency survive. On failure the segments are retried
+    /// individually without context, with a warning.
+    pub contextual: bool,
+    /// Cache translations locally so the same line (same languages, style
+    /// and glossary) is never sent to the provider twice.
+    pub cache: bool,
+    /// Cache file location. `None` uses `MANHWA_CACHE_PATH`, then
+    /// `$XDG_CACHE_HOME/manhwa-translator/`, then `~/.cache/manhwa-translator/`;
+    /// if none can be determined the cache stays in memory for the run.
+    pub cache_path: Option<PathBuf>,
+    /// Oldest entries are pruned beyond this many cached translations.
+    pub cache_max_entries: usize,
     /// Segments per request. Some providers cap request size.
     pub batch_size: usize,
     pub timeout_secs: u64,
@@ -231,6 +268,10 @@ impl Default for TranslateConfig {
             temperature: 0.3,
             glossary: BTreeMap::new(),
             style_prompt: None,
+            contextual: true,
+            cache: true,
+            cache_path: None,
+            cache_max_entries: 20_000,
             batch_size: 30,
             timeout_secs: 120,
             retries: 3,
@@ -242,6 +283,20 @@ impl TranslateConfig {
     fn validate(&self) -> Result<()> {
         if self.batch_size == 0 {
             anyhow::bail!("translate: batch_size must be >= 1");
+        }
+        if self.cache && self.cache_max_entries == 0 {
+            anyhow::bail!("translate: cache_max_entries must be >= 1 (or set cache = false)");
+        }
+        if !self.temperature.is_finite() {
+            anyhow::bail!("translate: temperature must be a finite number");
+        }
+        for (source, target) in &self.glossary {
+            if source.trim().is_empty() || target.trim().is_empty() {
+                anyhow::bail!(
+                    "translate.glossary: entries need a non-empty source and target \
+                     (got {source:?} = {target:?})"
+                );
+            }
         }
         Ok(())
     }
@@ -298,6 +353,10 @@ pub enum Align {
     Left,
     Center,
     Right,
+    /// Paragraph start: left in LTR text, right in RTL (Arabic) text.
+    Start,
+    /// Paragraph end: right in LTR text, left in RTL text.
+    End,
 }
 
 impl Default for Align {
@@ -311,10 +370,14 @@ impl FromStr for Align {
 
     fn from_str(s: &str) -> Result<Self> {
         Ok(match s.trim().to_ascii_lowercase().as_str() {
-            "left" | "start" => Align::Left,
+            "left" => Align::Left,
             "center" | "centre" | "middle" => Align::Center,
-            "right" | "end" => Align::Right,
-            other => anyhow::bail!("unknown alignment `{other}` (left|center|right)"),
+            "right" => Align::Right,
+            "start" => Align::Start,
+            "end" => Align::End,
+            other => {
+                anyhow::bail!("unknown alignment `{other}` (left|center|right|start|end)")
+            }
         })
     }
 }
@@ -349,7 +412,7 @@ impl Default for RenderConfig {
             font_size: None,
             min_font_size: 10.0,
             max_font_size: 48.0,
-            line_spacing: 1.28,
+            line_spacing: 1.18,
             padding_ratio: 0.10,
             text_color: "#111111".into(),
             stroke_width: 0,
@@ -362,14 +425,35 @@ impl Default for RenderConfig {
 
 impl RenderConfig {
     fn validate(&self) -> Result<()> {
+        // NaN comparisons are all false, so finiteness must be checked
+        // explicitly or `min_font_size = nan` slips through and the
+        // renderer panics (or `font_size = inf` loops forever).
+        for (name, value) in [
+            ("font_size", self.font_size),
+            ("min_font_size", Some(self.min_font_size)),
+            ("max_font_size", Some(self.max_font_size)),
+            ("line_spacing", Some(self.line_spacing)),
+            ("padding_ratio", Some(self.padding_ratio)),
+        ] {
+            if let Some(value) = value {
+                if !value.is_finite() {
+                    anyhow::bail!("render: {name} must be a finite number");
+                }
+            }
+        }
+        if let Some(size) = self.font_size {
+            if !(4.0..=512.0).contains(&size) {
+                anyhow::bail!("render: font_size must be in [4, 512]");
+            }
+        }
         if self.min_font_size < 4.0 {
             anyhow::bail!("render: min_font_size must be >= 4");
         }
-        if self.max_font_size < self.min_font_size {
-            anyhow::bail!("render: max_font_size must be >= min_font_size");
+        if self.max_font_size < self.min_font_size || self.max_font_size > 512.0 {
+            anyhow::bail!("render: max_font_size must be >= min_font_size and <= 512");
         }
-        if self.line_spacing < 1.0 {
-            anyhow::bail!("render: line_spacing must be >= 1.0");
+        if !(1.0..=4.0).contains(&self.line_spacing) {
+            anyhow::bail!("render: line_spacing must be in [1.0, 4.0]");
         }
         if !(0.0..0.45).contains(&self.padding_ratio) {
             anyhow::bail!("render: padding_ratio must be in [0, 0.45)");
@@ -385,6 +469,11 @@ impl RenderConfig {
 /// Parse `#rgb`, `#rrggbb` or `#rrggbbaa` into RGBA.
 pub fn parse_hex_color(s: &str) -> Result<[u8; 4]> {
     let hex = s.trim().trim_start_matches('#');
+    // Reject non-ASCII up front: byte-index slicing below would otherwise
+    // panic on a multi-byte character (e.g. `#aé`).
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        anyhow::bail!("expected #rgb, #rrggbb or #rrggbbaa");
+    }
     let expand = |c: u8| -> u8 { c * 17 };
     let n = |i: usize| -> Result<u8> {
         u8::from_str_radix(&hex[i..i + 2], 16).context("invalid hex digit")
@@ -417,6 +506,60 @@ mod tests {
         assert_eq!(parse_hex_color("ff8800").unwrap(), [255, 136, 0, 255]);
         assert_eq!(parse_hex_color("#11223344").unwrap(), [0x11, 0x22, 0x33, 0x44]);
         assert!(parse_hex_color("#12").is_err());
+        // Non-ASCII input must error, never panic on a char boundary.
+        assert!(parse_hex_color("#aé").is_err());
+        assert!(parse_hex_color("#ééé").is_err());
+        assert!(parse_hex_color("#zzzzzz").is_err());
+    }
+
+    #[test]
+    fn non_finite_font_sizes_are_rejected() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut cfg = Config::default();
+            cfg.render.min_font_size = bad;
+            assert!(cfg.validate().is_err(), "min_font_size={bad}");
+            let mut cfg = Config::default();
+            cfg.render.max_font_size = bad;
+            assert!(cfg.validate().is_err(), "max_font_size={bad}");
+            let mut cfg = Config::default();
+            cfg.render.font_size = Some(bad);
+            assert!(cfg.validate().is_err(), "font_size={bad}");
+            let mut cfg = Config::default();
+            cfg.render.line_spacing = bad;
+            assert!(cfg.validate().is_err(), "line_spacing={bad}");
+        }
+        // The same values arriving through TOML are rejected too.
+        let cfg: Config = toml::from_str("[render]\nmin_font_size = nan\n").unwrap();
+        assert!(cfg.validate().is_err());
+        let cfg: Config = toml::from_str("[render]\nfont_size = inf\n").unwrap();
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn glossary_and_cache_settings_validate() {
+        let mut cfg = Config::default();
+        assert!(cfg.translate.contextual && cfg.translate.cache);
+        cfg.translate
+            .glossary
+            .insert("Rowoon".to_string(), "راوون".to_string());
+        assert!(cfg.validate().is_ok());
+        cfg.translate
+            .glossary
+            .insert("Breck".to_string(), "  ".to_string());
+        assert!(cfg.validate().is_err(), "empty glossary target rejected");
+
+        let mut cfg = Config::default();
+        cfg.translate.cache_max_entries = 0;
+        assert!(cfg.validate().is_err());
+        cfg.translate.cache = false;
+        assert!(cfg.validate().is_ok(), "cap irrelevant when cache is off");
+
+        let cfg: Config = toml::from_str(
+            "[translate]\ncontextual = false\ncache = false\n[translate.glossary]\n\"Rowoon\" = \"راوون\"\n",
+        )
+        .unwrap();
+        assert!(!cfg.translate.contextual && !cfg.translate.cache);
+        assert_eq!(cfg.translate.glossary["Rowoon"], "راوون");
     }
 
     #[test]
